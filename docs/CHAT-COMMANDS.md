@@ -29,8 +29,10 @@
 
 `.help [cmd]` · `.coords [copy]` · `.toggle <module>` · `.panic` · `.list` ·
 `.config list|current|save|load <name>` · `.friend add|remove|list|notify|msg` ·
-`.enemy add|remove|list` · `.schem load|toggle|layer|nudge` ·
-`.build start|stop|status`
+`.enemy add|remove|list`
+
+> The `.schem load|toggle|layer|nudge` and `.build start|stop|status` commands were removed
+> together with the Schematica module. The schematic core (`core/schem`) is untouched.
 
 - `.toggle` resolves exact then unique-substring (case-insensitive);
   ambiguous matches list the candidates and change nothing.
@@ -39,8 +41,6 @@
 - `.config *` runs on Dispatchers.IO and calls the exact `Config` suspend
   functions the GUI uses; `current` tracks the last name touched via chat
   (best effort, per process).
-- `.build status` reads AutoBuilder's counters (placed/total, pending,
-  in-flight, failed, breaker) through the Schematica command surface.
 - Each `Def` carries syntax/description/example, so `.help` is always in
   sync — no parallel documentation table to maintain. (This file is exactly
   why: count of Defs ≙ printed count in the diag log.)

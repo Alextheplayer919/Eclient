@@ -4,11 +4,17 @@ Entry point for the docs/ folder. Everything here documents **what the code
 actually does today** — regenerate/update the reference docs whenever modules
 or protocol usage change.
 
+> **After the module rework:** every module implementation is gone.
+> `MODULES.md`, `AUTOSIGN.md`, `AUTOTORCH.md` and `NO_LAGBACK_V3*.md` now describe
+> removed modules and are kept for reference only. `SCHEMATICA.md` / `AUTOBUILD.md`
+> describe the still-present `core/schem` code. `CHAT-COMMANDS.md` no longer lists
+> `.schem` / `.build`. The LeHu fly lives in `archive/lehu-fly/`.
+
 ## Reference (generated from code, 2026-09-19)
 
 | Doc | Covers |
 |---|---|
-| **MODULES.md** | All 55 registered module instances: purpose, settings (defaults+ranges), packets read/created/sent, key functions. Includes the framework contract (`BaseModule`/`ModuleManager`), filename↔class-name drift table, and the unregistered-but-present files. |
+| **MODULES.md** | *(historical)* All 55 removed module instances: purpose, settings (defaults+ranges), packets read/created/sent, key functions. The framework contract (`BaseModule`/`ModuleManager`) in §0 still applies. |
 | **PROTOCOL.md** | Every CloudburstMC class used in the tree → consumer files, blast-radius ranking, the 15 invariants the code physically relies on, version-gate watchpoints. Start here when a protocol/codec/NBT dependency update breaks or changes behaviour. |
 | **CORE-ARCHITECTURE.md** | Relay topology (`RubidiumRelay`/`RubidiumRelaySession`, `serverBound`/`clientBound`), the `PacketEventBus` (cancel/replace semantics + threading), trackers (`EntityTracker` incl. the eye/feet Y-frame flag, `WorldBlockTracker`, `CollisionGuard`, `MovementCompliance`), god-utils (`PlacementUtil`, `InventoryUtil`, …), and one-liners for auth/config/session/ui. |
 

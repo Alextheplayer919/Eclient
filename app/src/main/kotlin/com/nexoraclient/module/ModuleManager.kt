@@ -2,18 +2,24 @@ package com.rubidiumclient.module
 
 import com.rubidiumclient.core.relay.RubidiumRelaySession
 import com.rubidiumclient.utils.DiagLog
-import com.rubidiumclient.module.combat.*
-import com.rubidiumclient.module.misc.*
-import com.rubidiumclient.module.movement.*
-import com.rubidiumclient.module.visual.*
-import com.rubidiumclient.module.player.*
-import com.rubidiumclient.module.world.*
 import com.rubidiumclient.core.commands.ChatCommands
 import com.rubidiumclient.events.PacketEventBus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/**
+ * Module registry.
+ *
+ * The module rework removed every shipped module implementation. The registry
+ * itself (this file), the module base class ([BaseModule]), the settings types
+ * and the categories are all unchanged, so new modules can be dropped straight
+ * in: extend `BaseModule`, then add one line to the `init` block below.
+ *
+ * The ClickGUI reads this object for everything it shows, so an empty registry
+ * simply renders empty categories — nothing else had to change for it to keep
+ * working.
+ */
 object ModuleManager {
 
     private val _modules = mutableListOf<BaseModule>()
@@ -105,79 +111,16 @@ object ModuleManager {
     fun worldModules()    = byCategory(ModuleCategory.WORLD)
     fun miscModules()     = byCategory(ModuleCategory.MISC)
 
-    // ── Auto‑register ALL modules on first access ──
+    // ── Module registration ──────────────────────────────────────────────
+    // No modules are registered: every implementation was removed in the
+    // rework. To add one, import it and list it here, e.g.
+    //
+    //     registerAll(
+    //         MyModule()
+    //     )
+    //
     init {
-        registerAll(
-            // ── COMBAT ──────────────────────────────────────────────
-            RotsAura(),
-            NeonAura(),
-            HitboxModule(),
-            Criticals(),
-            AutoTotem(),
-
-            // ── MOVEMENT ─────────────────────────────────────────────
-            Speed(),
-            MotionFly(),
-            NoLagback(),
-            CreativeFly(),
-            BypassFly(),
-            LifeboatFly(),
-            Jetpack(),
-            AirJump(),
-            NoFallDamage(),
-            NoSlowdown(),
-            AntiKnockback(),
-            AntiPiston(),
-            NoClipModule(),
-            FreeCamera(),
-            Timer(),
-            SpiderModule(),
-            FreeLook(),
-            Scaffold(),
-
-            // ── VISUAL ───────────────────────────────────────────────
-            ESP(),
-            TargetESP(),
-            Xray(),
-            FullBright(),
-            AntiBlind(),
-            NoFire(),
-            NoHurtCam(),
-            FOVChanger(),
-            ChunkFinder(),
-            ArrayListModule(),
-            ArmorHide(),
-
-            // ── PLAYER ───────────────────────────────────────────────
-            GodModeModule(),
-            AntiAfkModule(),
-            AntiLagModule(),
-
-            // ── WORLD ────────────────────────────────────────────────
-            WeatherControllerModule(),
-            NukerModule(),
-
-            // ── MISC ─────────────────────────────────────────────────
-            AutoBaseFinder(),
-            AutoTravel(),
-            AutoMine(),
-            ChatSpammer(),
-            ChatAdvertiser(),
-            PopCounter(),
-            ArmorHudModule(),
-            AutoSprintModule(),
-            ComboShortcut(1),
-            ComboShortcut(2),
-            AutoDisconnect(),
-            Performance(),
-            FlightProbe(),
-            Schematica(),
-            CommandHelper(),
-            PacketCollector(),
-            // ── WORLD (utility, v3 feature set) ─────────────────────
-            AutoSign(),
-            AutoTorch()
-        )
+        registerAll()
         ChatCommands.init()
     }
 }
