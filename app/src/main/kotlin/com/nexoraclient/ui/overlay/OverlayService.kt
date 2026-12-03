@@ -1405,7 +1405,7 @@ private fun ModuleSettingsPopup(
                 Text(
                     module.name,
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.Black,
+                    fontWeight = FontWeight.ExtraBold,
                     color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1529,7 +1529,7 @@ private fun CsgoMenu(
                 Text(
                     "ECLIENT",
                     fontSize = 15.sp,
-                    fontWeight = FontWeight.Black,
+                    fontWeight = FontWeight.ExtraBold,
                     color = RubidiumAccentLight
                 )
                 MenuSearchHeader(
@@ -1610,7 +1610,7 @@ private fun CsgoMenu(
                                     Text(
                                         tab.display.uppercase(),
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.Black,
+                                        fontWeight = FontWeight.ExtraBold,
                                         color = RubidiumOnBackground
                                     )
                                     Text(
@@ -1715,7 +1715,7 @@ private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
         Text(
             if (enabled) "ON" else "OFF",
             fontSize = 10.sp,
-            fontWeight = FontWeight.Black,
+            fontWeight = FontWeight.ExtraBold,
             color = if (enabled) RubidiumAccentLight else RubidiumOnSurfaceDim
         )
     }
