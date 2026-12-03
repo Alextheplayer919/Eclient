@@ -56,6 +56,7 @@ import com.rubidiumclient.config.Pos
 import com.rubidiumclient.module.*
 import com.rubidiumclient.module.social.FriendManager
 import com.rubidiumclient.session.SessionManager
+import com.rubidiumclient.utils.DiagLog
 import com.rubidiumclient.ui.dashboard.OverlayUiStore
 import com.rubidiumclient.ui.dashboard.OverlayUiStyle
 import com.rubidiumclient.ui.theme.*
@@ -63,6 +64,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -73,6 +75,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     companion object {
         private const val CHANNEL_ID = "ox_overlay"
         private const val NOTIF_ID   = 1002
+        private const val ACTION_STOP_OVERLAY = "com.rubidiumclient.STOP_OVERLAY"
         private const val TAG        = "EClientOverlay"
 
         fun start(ctx: Context) {
@@ -90,7 +93,11 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private val ssrCtrl = SavedStateRegistryController.create(this)
     override val savedStateRegistry: SavedStateRegistry get() = ssrCtrl.savedStateRegistry
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Re-created by ensureAlive(): stopSelf() is asynchronous, so a quick
+    // disconnect -> connect can deliver onStartCommand to this same instance
+    // after tearDown() has already cancelled the scope. Without the reset the
+    // service would come back with a dead poller and no volume toggle.
+    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var wm: android.view.WindowManager
     private var isAttached = false
@@ -116,23 +123,87 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
     private var blockedLogged = false
     private var retries = 0
+    private var tornDown = false
     private val RETRY_LOG_AT = 4
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_OVERLAY) {
+            DiagLog.log(TAG, "stop requested from the notification")
+            tearDown()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureAlive()
+
         startForeground(NOTIF_ID, buildNotif(if (mayDrawOverlays()) "HUD aktif" else "Overlay blocked — allow \"Display over other apps\"", ongoing = true))
         showOverlay()
         lcReg.currentState = Lifecycle.State.RESUMED
         OverlayState.setOverlayVisible(true)
         startStatsPoller()
-        return START_STICKY
+        // NOT sticky: the service must only ever run because the user asked for
+        // it. With START_STICKY the system re-created the service (and re-added
+        // the overlay) after the process was killed or the task was swiped
+        // away, so the GUI kept reappearing with no way to dismiss it.
+        return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
+    /**
+     * Swiping the app out of Recents destroys the task but, by default, leaves
+     * a started Service running — its window overlays keep floating over
+     * whatever is on screen with no UI left to turn them off. Tear down
+     * explicitly: remove every overlay window, drop the foreground state and
+     * notification, then stop.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DiagLog.log(TAG, "task removed — shutting the overlay down")
+        tearDown()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /** Re-arms a service instance that was torn down but is still alive. */
+    private fun ensureAlive() {
+        if (!tornDown) return
+        DiagLog.log(TAG, "re-starting after a teardown on the same instance")
+        tornDown = false
+        if (serviceScope.coroutineContext[Job]?.isActive != true) {
+            serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        }
+        lcReg.currentState = Lifecycle.State.CREATED
+    }
+
+    /**
+     * Single teardown path for both onTaskRemoved() and onDestroy(), so the
+     * two can never leave different halves of the service alive.
+     */
+    private fun tearDown() {
+        if (tornDown) return
+        tornDown = true
+
         lcReg.currentState = Lifecycle.State.DESTROYED
         OverlayPositions.onChanged = null
         OverlayState.setOverlayVisible(false)
+        OverlayState.setMenuOpen(false)
+
         volumeToggleJob?.cancel()
+        // The stats poller would otherwise keep running on a supervisor scope
+        // that is never cancelled, holding the service (and its Windows) alive.
+        serviceScope.cancel()
+
         removeAllOverlays()
+
+        runCatching { stopForegroundCompat() }
+        runCatching { NotificationManagerCompat.from(this).cancel(NOTIF_ID) }
+    }
+
+    // minSdk is 26, so Service.STOP_FOREGROUND_REMOVE (API 24) is always available.
+    private fun stopForegroundCompat() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onDestroy() {
+        tearDown()
         super.onDestroy()
     }
 
@@ -433,7 +504,20 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             // live. Without this, a blocked overlay gave the user a
             // notification and no route to the fix.
             .setContentIntent(openDashboardIntent())
+            // An escape hatch that works even if the task is already gone:
+            // notification actions are broadcast to the service via its own
+            // PendingIntent, so the overlay can always be dismissed.
+            .addAction(0, "Stop overlay", stopOverlayIntent())
             .build()
+
+    private fun stopOverlayIntent(): android.app.PendingIntent? = runCatching {
+        android.app.PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OverlayService::class.java).setAction(ACTION_STOP_OVERLAY),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+    }.getOrNull()
 
     private fun openDashboardIntent(): android.app.PendingIntent? = runCatching {
         android.app.PendingIntent.getActivity(

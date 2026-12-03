@@ -282,6 +282,12 @@ class DashboardActivity : ComponentActivity() {
     }
 
     private fun stopRelay() {
+        // Kill the overlay FIRST. It is the only part of the teardown the user
+        // can see, so it must not depend on anything below throwing or hanging:
+        // a session shutdown that stalls used to leave the click GUI floating
+        // on screen, which read as "disconnect does nothing".
+        OverlayService.stop(this)
+
         // SessionManager.stop() now updates state immediately and does the heavy
         // Netty shutdown work on its own background scope (see SessionManager.kt),
         // so it doesn't block the main thread here; no need to wrap it in
@@ -289,7 +295,6 @@ class DashboardActivity : ComponentActivity() {
         SessionManager.stop()
         PacketEventBus.clear()
         EntityTracker.reset()
-        OverlayService.stop(this)
     }
 
     override fun onDestroy() {
