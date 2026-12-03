@@ -3,6 +3,10 @@ name: OxClient APK Build
 on:
   push:
     branches: [ main, master ]
+  # PR builds: the whole point of a branch is to find out whether it compiles
+  # before it reaches main. Every release/signing/publish step below is gated on
+  # github.ref == 'refs/heads/main', so a pull_request run only builds + tests.
+  pull_request:
   workflow_dispatch:
 
 permissions:
