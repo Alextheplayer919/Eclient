@@ -1,5 +1,11 @@
 # Modules — complete reference
 
+> **⚠️ Historical document.** Every module described below was **removed** in the module rework.
+> `module/` now contains only the framework (`BaseModule.kt`, `ModuleManager.kt`) and the
+> `social/FriendManager.kt` helper; `ModuleManager` registers nothing. This file is kept as a
+> reference for what the removed modules did (and as a spec to rebuild from). The LeHu fly
+> (`MotionFly`) was preserved in [`archive/lehu-fly/`](../archive/lehu-fly/).
+
 **Purpose.** This file documents every registered module: what it does, its
 settings, the packets it reads/sends, and its most important functions. It
 exists so that when a dependency bump (CloudburstMC protocol, codecs, NBT)

@@ -15,7 +15,6 @@ import com.rubidiumclient.events.PacketEvent
 import com.rubidiumclient.events.PacketEventBus
 import com.rubidiumclient.module.BaseModule
 import com.rubidiumclient.module.ModuleManager
-import com.rubidiumclient.module.misc.Schematica
 import com.rubidiumclient.utils.DiagLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -310,70 +309,11 @@ object ChatCommands : PacketEventBus.PacketListener {
             say(s, if (l.isEmpty()) "§7[Enemies]§r list is empty" else "§b[Enemies]§r §f" + l.joinToString("§7, §f"))
         })
 
-        // ── schematic / build ──────────────────────────────────────────
-
-        reg(Def("schem load", ".schem load <file>", "build",
-            "Loads a schematic by filename from the schematics folder (enables Schematica if needed).",
-            ".schem load base.litematic") { s, a ->
-            val name = a.firstOrNull() ?: run { say(s, "§c[Cmd]§r usage: .schem load <file>"); return@Def }
-            val schem = schematica(s) ?: return@Def
-            if (!schem.isEnabled) ModuleManager.enable(schem)
-            schem.cmdSchemLoad(name)
-            say(s, "§b[Schem]§r loading §f$name§r…")
-        })
-
-        reg(Def("schem toggle", ".schem toggle", "build",
-            "Toggles just the ghost render on/off.", ".schem toggle") { s, _ ->
-            val schem = schematica(s) ?: return@Def
-            val vis = schem.cmdSchemToggleGhost()
-            say(s, "§b[Schem]§r ghost ${if (vis) "§aVISIBLE" else "§cHIDDEN"}")
-        })
-
-        reg(Def("schem layer", ".schem layer <n>", "build",
-            "Sets the visible Y layer (0 = all).", ".schem layer 6") { s, a ->
-            val n = a.firstOrNull()?.toIntOrNull() ?: run { say(s, "§c[Cmd]§r usage: .schem layer <n>"); return@Def }
-            val schem = schematica(s) ?: return@Def
-            schem.cmdSchemLayer(n)
-            say(s, "§b[Schem]§r layer = $n")
-        })
-
-        reg(Def("schem nudge", ".schem nudge <x> <y> <z>", "build",
-            "Offsets the ghost anchor (recomputed from your position).", ".schem nudge 1 0 -2") { s, a ->
-            if (a.size < 3) { say(s, "§c[Cmd]§r usage: .schem nudge <x> <y> <z>"); return@Def }
-            val (x, y, z) = Triple(a[0].toIntOrNull(), a[1].toIntOrNull(), a[2].toIntOrNull())
-            if (x == null || y == null || z == null) { say(s, "§c[Cmd]§r numbers only"); return@Def }
-            val schem = schematica(s) ?: return@Def
-            schem.cmdSchemNudge(x, y, z)
-            say(s, "§b[Schem]§r nudged ($x, $y, $z)")
-        })
-
-        reg(Def("build start", ".build start", "build",
-            "Starts the printer (enables Schematica if needed).", ".build start") { s, _ ->
-            val schem = schematica(s) ?: return@Def
-            if (!schem.isEnabled) ModuleManager.enable(schem)
-            say(s, "§b[Build]§r " + schem.cmdBuildStart())
-        })
-
-        reg(Def("build stop", ".build stop", "build",
-            "Stops the printer cleanly — in-flight placements complete, pending cells abandoned.",
-            ".build stop") { s, _ ->
-            val schem = schematica(s) ?: return@Def
-            say(s, "§b[Build]§r " + schem.cmdBuildStop())
-        })
-
-        reg(Def("build status", ".build status", "build",
-            "Progress: placed / total, pending, in-flight, failed, circuit-breaker.",
-            ".build status") { s, _ ->
-            val schem = schematica(s) ?: return@Def
-            say(s, "§b[Build]§r " + schem.cmdBuildStatus())
-        })
+        // The .schem / .build commands lived here and drove the Schematica
+        // module. They were removed together with that module; the schematic
+        // core (core/schem) itself is untouched and still available to new
+        // modules.
     }
 
     @Volatile private var currentConfig: String? = null
-
-    private fun schematica(s: RubidiumRelaySession): Schematica? {
-        val schem = ModuleManager.byName("Schematica") as? Schematica
-        if (schem == null) say(s, "§c[Cmd]§r Schematica module not found")
-        return schem
-    }
 }

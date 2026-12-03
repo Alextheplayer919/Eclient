@@ -11,7 +11,6 @@ import android.provider.Settings
 import android.os.IBinder
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -28,26 +27,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.foundation.Canvas
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalContext
-import com.rubidiumclient.core.schem.SchematicLoader
-import java.io.File
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,27 +53,19 @@ import com.rubidiumclient.R
 import com.rubidiumclient.config.Config
 import com.rubidiumclient.config.OverlayPositions
 import com.rubidiumclient.config.Pos
-import com.rubidiumclient.core.proxy.EntityTracker
-import com.rubidiumclient.events.PacketEventBus
 import com.rubidiumclient.module.*
-import com.rubidiumclient.module.misc.ComboShortcut
-import com.rubidiumclient.module.misc.CommandHelper
-import com.rubidiumclient.module.misc.Performance
 import com.rubidiumclient.module.social.FriendManager
 import com.rubidiumclient.session.SessionManager
+import com.rubidiumclient.utils.DiagLog
 import com.rubidiumclient.ui.dashboard.OverlayUiStore
 import com.rubidiumclient.ui.dashboard.OverlayUiStyle
 import com.rubidiumclient.ui.theme.*
-import com.rubidiumclient.utils.InventoryUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -95,6 +75,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     companion object {
         private const val CHANNEL_ID = "ox_overlay"
         private const val NOTIF_ID   = 1002
+        private const val ACTION_STOP_OVERLAY = "com.rubidiumclient.STOP_OVERLAY"
         private const val TAG        = "EClientOverlay"
 
         fun start(ctx: Context) {
@@ -112,18 +93,18 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
     private val ssrCtrl = SavedStateRegistryController.create(this)
     override val savedStateRegistry: SavedStateRegistry get() = ssrCtrl.savedStateRegistry
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Re-created by ensureAlive(): stopSelf() is asynchronous, so a quick
+    // disconnect -> connect can deliver onStartCommand to this same instance
+    // after tearDown() has already cancelled the scope. Without the reset the
+    // service would come back with a dead poller and no volume toggle.
+    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var wm: android.view.WindowManager
     private var isAttached = false
 
     private var menuView : ComposeView? = null
-    private var totemView : ComposeView? = null
-    private var perfHudView : ComposeView? = null
-    private var fabView   : ComposeView? = null
-    private var espView  : ESPOverlayView? = null
+    private var fabView  : ComposeView? = null
     private val shortcutViews = mutableMapOf<String, ComposeView>()
-    private val commandShortcutViews = mutableMapOf<String, ComposeView>()
 
     private var volumeToggleJob: Job? = null
 
@@ -142,23 +123,87 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
 
     private var blockedLogged = false
     private var retries = 0
+    private var tornDown = false
     private val RETRY_LOG_AT = 4
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_OVERLAY) {
+            DiagLog.log(TAG, "stop requested from the notification")
+            tearDown()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureAlive()
+
         startForeground(NOTIF_ID, buildNotif(if (mayDrawOverlays()) "HUD aktif" else "Overlay blocked — allow \"Display over other apps\"", ongoing = true))
         showOverlay()
         lcReg.currentState = Lifecycle.State.RESUMED
         OverlayState.setOverlayVisible(true)
         startStatsPoller()
-        return START_STICKY
+        // NOT sticky: the service must only ever run because the user asked for
+        // it. With START_STICKY the system re-created the service (and re-added
+        // the overlay) after the process was killed or the task was swiped
+        // away, so the GUI kept reappearing with no way to dismiss it.
+        return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
+    /**
+     * Swiping the app out of Recents destroys the task but, by default, leaves
+     * a started Service running — its window overlays keep floating over
+     * whatever is on screen with no UI left to turn them off. Tear down
+     * explicitly: remove every overlay window, drop the foreground state and
+     * notification, then stop.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DiagLog.log(TAG, "task removed — shutting the overlay down")
+        tearDown()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /** Re-arms a service instance that was torn down but is still alive. */
+    private fun ensureAlive() {
+        if (!tornDown) return
+        DiagLog.log(TAG, "re-starting after a teardown on the same instance")
+        tornDown = false
+        if (serviceScope.coroutineContext[Job]?.isActive != true) {
+            serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        }
+        lcReg.currentState = Lifecycle.State.CREATED
+    }
+
+    /**
+     * Single teardown path for both onTaskRemoved() and onDestroy(), so the
+     * two can never leave different halves of the service alive.
+     */
+    private fun tearDown() {
+        if (tornDown) return
+        tornDown = true
+
         lcReg.currentState = Lifecycle.State.DESTROYED
         OverlayPositions.onChanged = null
         OverlayState.setOverlayVisible(false)
+        OverlayState.setMenuOpen(false)
+
         volumeToggleJob?.cancel()
+        // The stats poller would otherwise keep running on a supervisor scope
+        // that is never cancelled, holding the service (and its Windows) alive.
+        serviceScope.cancel()
+
         removeAllOverlays()
+
+        runCatching { stopForegroundCompat() }
+        runCatching { NotificationManagerCompat.from(this).cancel(NOTIF_ID) }
+    }
+
+    // minSdk is 26, so Service.STOP_FOREGROUND_REMOVE (API 24) is always available.
+    private fun stopForegroundCompat() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onDestroy() {
+        tearDown()
         super.onDestroy()
     }
 
@@ -187,11 +232,6 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
                 }
 
                 OverlayState.updateActiveModuleCount(ModuleManager.enabledCount())
-                val invSnapshot = EntityTracker.getInventorySnapshot()
-                val totemCount = invSnapshot.count { (slot, item) ->
-                    (slot in 0..35 || slot == 119) && InventoryUtil.isTotem(item)
-                }
-                OverlayState.updateTotemCount(totemCount)
 
                 delay(500L)
             }
@@ -284,54 +324,9 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             return   // the retry loop in startStatsPoller() picks it up once granted
         }
         try {
-            val espParams = overlayParams(
-                android.view.WindowManager.LayoutParams.MATCH_PARENT,
-                android.view.WindowManager.LayoutParams.MATCH_PARENT,
-                touchable = false
-            )
-            espView = ESPOverlayView(this)
-            wm.addView(espView, espParams)
-            espView?.startRenderLoop()
-
-            val totemParams = overlayParams(
-                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                OverlayPositions.totem.x, OverlayPositions.totem.y
-            )
-            totemView = composeView {
-                TotemCounterIcon(
-                    onDrag = { dx, dy ->
-                        val next = Pos(OverlayPositions.totem.x + dx, OverlayPositions.totem.y + dy)
-                        OverlayPositions.totem = next
-                        totemParams.x = next.x.roundToInt()
-                        totemParams.y = next.y.roundToInt()
-                        safeUpdate(totemView, totemParams)
-                    }
-                )
-            }
-            wm.addView(totemView, totemParams)
-
-            val perfHudParams = overlayParams(
-                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                OverlayPositions.perfHud.x, OverlayPositions.perfHud.y
-            )
-            perfHudView = composeView {
-                PerformanceHudLabel(
-                    onDrag = { dx, dy ->
-                        val next = Pos(OverlayPositions.perfHud.x + dx, OverlayPositions.perfHud.y + dy)
-                        OverlayPositions.perfHud = next
-                        perfHudParams.x = next.x.roundToInt()
-                        perfHudParams.y = next.y.roundToInt()
-                        safeUpdate(perfHudView, perfHudParams)
-                    }
-                )
-            }
-            wm.addView(perfHudView, perfHudParams)
-
-            // FIX: FAB önceden sadece Classic stilinde oluşturuluyordu (menüyü
-            // açmanın tek yolu volume tuşu kalıyordu). Grid Menu seçiliyken de
-            // aynı FAB gösterilmeli, stil koşulu kaldırıldı.
+            // The FAB is the only way to open the menu by touch (the volume
+            // keys are the other), so it is always created, whatever the
+            // selected menu style is.
             val fabParams = overlayParams(
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT,
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT,
@@ -352,11 +347,10 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             wm.addView(fabView, fabParams)
 
             refreshShortcuts()
-            refreshCommandShortcuts()
             isAttached = true
             blockedLogged = false
             retries = 0
-            android.util.Log.i(TAG, "overlay attached: FAB + HUD + ESP are live")
+            android.util.Log.i(TAG, "overlay attached: FAB + menu are live")
         } catch (e: Exception) {
             // Never silent again: this is the line that would have answered
             // "the clickgui doesn't show up" the first time it was asked.
@@ -399,43 +393,6 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         }
     }
 
-    private fun refreshCommandShortcuts() {
-        val helper = ModuleManager.byName("CommandHelper") as? CommandHelper
-        val activeEntries = if (helper?.isEnabled == true) helper.entries.toSet() else emptySet()
-
-        commandShortcutViews.entries.filter { it.key !in activeEntries }.forEach { (entry, view) ->
-            if (safeRemoveView(view)) {
-                commandShortcutViews.remove(entry)
-                OverlayPositions.commandShortcuts.remove(entry)
-            }
-        }
-        activeEntries.forEachIndexed { idx, entry ->
-            if (entry !in commandShortcutViews) {
-                val pos = OverlayPositions.commandShortcuts.getOrPut(entry) { Pos(50f, 620f + idx * 50f) }
-                val params = overlayParams(
-                    android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                    android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                    pos.x, pos.y
-                )
-                val view = composeView {
-                    CommandEntryButton(
-                        text   = entry,
-                        onDrag = { dx, dy ->
-                            val cur = OverlayPositions.commandShortcuts[entry] ?: Pos(0f, 0f)
-                            val next = Pos(cur.x + dx, cur.y + dy)
-                            OverlayPositions.commandShortcuts[entry] = next
-                            params.x = next.x.roundToInt(); params.y = next.y.roundToInt()
-                            safeUpdate(commandShortcutViews[entry], params)
-                        },
-                        onTap = { helper?.send(entry) }
-                    )
-                }
-                commandShortcutViews[entry] = view
-                try { wm.addView(view, params) } catch (_: Exception) {}
-            }
-        }
-    }
-
     private fun toggleMenu() { if (menuView != null) hideMenu() else showMenu() }
 
     private fun showMenu() {
@@ -451,34 +408,25 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    // FIX (siyah ekran): burası daha önce non-GRID (Classic/HileMenu)
-                    // stilinde tam ekranı kaplayan MATCH_PARENT pencerenin arka planını
-                    // düz Color.Black yapıyordu. HileMenu sadece dar bir yan panel
-                    // (Alignment.CenterStart) — geri kalan tüm ekran bilerek şeffaf
-                    // olmalı ki arkadaki oyun görünsün. GRID zaten Transparent
-                    // kullanıyordu, aynı davranışı buraya da uyguladım.
+                    // The Classic menu is only a narrow side panel
+                    // (Alignment.CenterStart) — the rest of the screen must stay
+                    // transparent so the game behind it remains visible. The
+                    // CS:GO window is centred, same behaviour.
                     .background(Color.Transparent)
                     .pointerInput(Unit) { detectTapGestures { hideMenu() } }
             ) {
-                if (uiStyle == OverlayUiStyle.GRID) {
-                    GridMenu(
-                        onClose           = { hideMenu() },
-                        moduleVersion     = moduleVersion,
-                        onShortcutChanged = { refreshShortcuts(); refreshCommandShortcuts() },
-                        modifier          = Modifier.fillMaxSize()
-                    )
-                } else if (uiStyle == OverlayUiStyle.CSGO) {
+                if (uiStyle == OverlayUiStyle.CSGO) {
                     CsgoMenu(
                         onClose           = { hideMenu() },
                         moduleVersion     = moduleVersion,
-                        onShortcutChanged = { refreshShortcuts(); refreshCommandShortcuts() },
+                        onShortcutChanged = { refreshShortcuts() },
                         modifier          = Modifier.fillMaxSize()
                     )
                 } else {
                     HileMenu(
                         onClose               = { hideMenu() },
                         moduleVersion         = moduleVersion,
-                        onShortcutChanged     = { refreshShortcuts(); refreshCommandShortcuts() },
+                        onShortcutChanged     = { refreshShortcuts() },
                         modifier              = Modifier.align(Alignment.CenterStart)
                     )
                 }
@@ -497,15 +445,15 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
         if (!safeRemoveView(view)) return // kaldıramadık, state'i senkron tutma (çift hayalet pencereyi önle)
         menuView = null
         OverlayState.setMenuOpen(false)
-        GridSettingsPopup.close() // menü kapanınca ortada açık kalmış ayar kutusu da kapansın
+        SettingsPopupHost.close() // menü kapanınca ortada açık kalmış ayar kutusu da kapansın
     }
 
     private fun removeAllOverlays() {
         hideMenu()
-        listOfNotNull(totemView, perfHudView, fabView, espView).plus(shortcutViews.values).plus(commandShortcutViews.values).forEach { v ->
+        listOfNotNull(fabView).plus(shortcutViews.values).forEach { v ->
             safeRemoveView(v)
         }
-        totemView = null; perfHudView = null; fabView = null; espView = null; shortcutViews.clear(); commandShortcutViews.clear(); isAttached = false
+        fabView = null; shortcutViews.clear(); isAttached = false
     }
 
     private fun safeUpdate(view: ComposeView?, params: android.view.WindowManager.LayoutParams) {
@@ -520,18 +468,21 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             params.x = pos.x.roundToInt(); params.y = pos.y.roundToInt()
             safeUpdate(view, params)
         }
-        snap(totemView, OverlayPositions.totem)
-        snap(perfHudView, OverlayPositions.perfHud)
         snap(fabView, OverlayPositions.fab)
         shortcutViews.forEach { (name, view) -> OverlayPositions.shortcuts[name]?.let { snap(view, it) } }
-        commandShortcutViews.forEach { (entry, view) -> OverlayPositions.commandShortcuts[entry]?.let { snap(view, it) } }
     }
 
+    /**
+     * Every overlay window is a ComposeView, and every one of them is wrapped
+     * in the app theme so the pastel-yellow palette and JetBrains Mono apply
+     * to the whole ClickGUI (these windows are added by a Service, so they do
+     * not inherit an Activity's theme).
+     */
     private fun composeView(content: @Composable () -> Unit) =
         ComposeView(this).apply {
             setViewTreeLifecycleOwner(this@OverlayService)
             setViewTreeSavedStateRegistryOwner(this@OverlayService)
-            setContent(content)
+            setContent { RubidiumClientTheme { content() } }
         }
 
     private fun createChannel() {
@@ -553,7 +504,20 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner {
             // live. Without this, a blocked overlay gave the user a
             // notification and no route to the fix.
             .setContentIntent(openDashboardIntent())
+            // An escape hatch that works even if the task is already gone:
+            // notification actions are broadcast to the service via its own
+            // PendingIntent, so the overlay can always be dismissed.
+            .addAction(0, "Stop overlay", stopOverlayIntent())
             .build()
+
+    private fun stopOverlayIntent(): android.app.PendingIntent? = runCatching {
+        android.app.PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OverlayService::class.java).setAction(ACTION_STOP_OVERLAY),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+    }.getOrNull()
 
     private fun openDashboardIntent(): android.app.PendingIntent? = runCatching {
         android.app.PendingIntent.getActivity(
@@ -574,137 +538,9 @@ object VolumeToggleBus {
 }
 
 
-@Composable
-private fun PerformanceHudLabel(onDrag: (Float, Float) -> Unit) {
-    var totalDrag by remember { mutableFloatStateOf(0f) }
-
-    val perfModule = remember { ModuleManager.byName("Performance") as? Performance }
-    var hudVisible by remember { mutableStateOf(perfModule?.showPerformanceHud?.value ?: false) }
-    // BoolSetting'in kendi Flow'u yok, bu yüzden ayar değişimini diğer
-    // ayarlar gibi (AutoTotem'in enabledFlow'u hariç) hafif bir polling ile
-    // takip ediyoruz — menüden açılıp kapatıldığında HUD anında tepki verir.
-    // perfModule bulunamazsa (ör. henüz kayıtlı değilse) döngüye hiç girmiyoruz.
-    LaunchedEffect(perfModule) {
-        val mod = perfModule ?: return@LaunchedEffect
-        while (isActive) {
-            hudVisible = mod.showPerformanceHud.value
-            delay(300L)
-        }
-    }
-
-    val fps  = OverlayState.currentFps
-    val ping = OverlayState.currentPingMs
-
-    val fpsColor = when {
-        fps in 1..29 -> Color(0xFFFF453A)
-        fps == 0     -> Color.White.copy(alpha = 0.65f)
-        else         -> Color.White.copy(alpha = 0.9f)
-    }
-    val pingColor = when {
-        ping >= 150 -> Color(0xFFFF453A)
-        ping >= 80  -> Color(0xFFFFD60A)
-        else        -> Color.White.copy(alpha = 0.9f)
-    }
-
-    AnimatedVisibility(
-        visible = hudVisible,
-        enter   = fadeIn() + expandHorizontally(),
-        exit    = fadeOut() + shrinkHorizontally()
-    ) {
-    Row(
-        modifier = Modifier
-            .wrapContentSize()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xDD1E1E2E))
-            .border(1.dp, Color(0xFF585B70), RoundedCornerShape(8.dp))
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = { totalDrag = 0f },
-                    onDragEnd   = { },
-                    onDrag      = { change, offset ->
-                        change.consume()
-                        totalDrag += kotlin.math.abs(offset.x) + kotlin.math.abs(offset.y)
-                        onDrag(offset.x, offset.y)
-                    }
-                )
-            }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text       = "$fps FPS",
-            fontSize   = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            color      = fpsColor
-        )
-        Text(
-            text       = "${ping}ms",
-            fontSize   = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            color      = pingColor
-        )
-    }
-    }
-}
-
-@Composable
-private fun TotemCounterIcon(onDrag: (Float, Float) -> Unit) {
-    val count      = OverlayState.totemCount
-    var totalDrag  by remember { mutableFloatStateOf(0f) }
-
-    val autoTotem  = remember { ModuleManager.byName("AutoTotem") }
-    var autoTotemEnabled by remember { mutableStateOf(autoTotem?.isEnabled ?: false) }
-    LaunchedEffect(autoTotem) {
-        autoTotem?.enabledFlow?.collect { autoTotemEnabled = it }
-    }
-
-    AnimatedVisibility(
-        visible = autoTotemEnabled,
-        enter   = fadeIn() + expandHorizontally(),
-        exit    = fadeOut() + shrinkHorizontally()
-    ) {
-    Row(
-        modifier = Modifier
-            .wrapContentSize()
-            .clip(RoundedCornerShape(50.dp))
-            .background(Color(0xDD1E1E2E))
-            .border(1.dp, Color(0xFF585B70), RoundedCornerShape(50.dp))
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = { totalDrag = 0f },
-                    onDragEnd   = { },
-                    onDrag      = { change, offset ->
-                        change.consume()
-                        totalDrag += kotlin.math.abs(offset.x) + kotlin.math.abs(offset.y)
-                        onDrag(offset.x, offset.y)
-                    }
-                )
-            }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        androidx.compose.foundation.Image(
-            painter            = painterResource(id = R.drawable.ic_totem),
-            contentDescription = "Totem",
-            modifier           = Modifier.size(22.dp)
-        )
-        Text(
-            text       = "$count",
-            fontSize   = 14.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            color      = when {
-                count > 5 -> Color.White
-                else      -> Color(0xFFFF453A)
-            }
-        )
-    }
-    }
-}
+// ─────────────────────────────────────────────────────────────────────────
+// Floating widgets
+// ─────────────────────────────────────────────────────────────────────────
 
 @Composable
 private fun MenuFab(onClick: () -> Unit, onDrag: (Float, Float) -> Unit) {
@@ -715,8 +551,10 @@ private fun MenuFab(onClick: () -> Unit, onDrag: (Float, Float) -> Unit) {
         modifier = Modifier
             .size(46.dp)
             .clip(CircleShape)
-            .background(Color(0xDD181825))
-            .border(1.5.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+            // The logo is a white glyph, so the disc behind it stays dark; the
+            // pastel-yellow ring is what ties it to the rest of the GUI.
+            .background(RubidiumOnBackground)
+            .border(2.dp, RubidiumAccent, CircleShape)
             .pointerInput(Unit) { detectTapGestures(onTap = { if (!isDragging) onClick() }) }
             .pointerInput(Unit) {
                 detectDragGestures(
@@ -745,9 +583,9 @@ private fun ShortcutButton(module: BaseModule, onDrag: (Float, Float) -> Unit, o
     var isDragging by remember { mutableStateOf(false) }
     LaunchedEffect(module) { module.enabledFlow.collect { enabled = it } }
 
-    val bgColor = if (enabled) RubidiumSurfaceVar else RubidiumSurface
-    val borderColor = if (enabled) RubidiumAccentLight.copy(0.9f) else RubidiumOutline.copy(0.5f)
-    val textColor   = if (enabled) Color.White else RubidiumOnSurface.copy(0.6f)
+    val bgColor = if (enabled) RubidiumModuleActive else RubidiumSurface
+    val borderColor = if (enabled) RubidiumModuleActiveBorder else RubidiumOutlineStrong
+    val textColor   = if (enabled) RubidiumModuleActiveText else RubidiumOnSurface
 
     Box(
         modifier = Modifier
@@ -778,39 +616,9 @@ private fun ShortcutButton(module: BaseModule, onDrag: (Float, Float) -> Unit, o
 }
 
 
-@Composable
-private fun CommandEntryButton(text: String, onDrag: (Float, Float) -> Unit, onTap: () -> Unit) {
-    var totalDrag  by remember { mutableFloatStateOf(0f) }
-    var isDragging by remember { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .wrapContentSize()
-            .clip(RoundedCornerShape(50.dp))
-            .background(RubidiumSurfaceVar)
-            .border(1.5.dp, RubidiumAccentLight.copy(0.9f), RoundedCornerShape(50.dp))
-            .pointerInput(Unit) { detectTapGestures(onTap = { if (!isDragging) onTap() }) }
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = { isDragging = true; totalDrag = 0f },
-                    onDragEnd   = { isDragging = false; if (totalDrag < 12f) onTap() },
-                    onDrag      = { c, o -> c.consume(); totalDrag += abs(o.x) + abs(o.y); onDrag(o.x, o.y) }
-                )
-            }
-            .padding(horizontal = 16.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 96.dp)
-        )
-    }
-}
+// ─────────────────────────────────────────────────────────────────────────
+// Classic menu (side panel)
+// ─────────────────────────────────────────────────────────────────────────
 
 private enum class MenuSection(val displayName: String) {
     COMBAT("Combat"), MOVEMENT("Movement"), VISUAL("Visual"), PLAYER("Player"), WORLD("World"), MISC("Misc"),
@@ -849,7 +657,7 @@ private fun HileMenu(
             .width(300.dp)
             .background(
                 Brush.verticalGradient(
-                    listOf(RubidiumBackground.copy(alpha = 0.72f), Color(0xFF11111B).copy(alpha = 0.72f))
+                    listOf(RubidiumBackground.copy(alpha = 0.96f), RubidiumSurface.copy(alpha = 0.96f))
                 )
             )
             .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp))
@@ -874,7 +682,7 @@ private fun HileMenu(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
-                            .background(if (relayActive) RubidiumSuccess.copy(0.2f) else RubidiumError.copy(0.15f))
+                            .background(if (relayActive) RubidiumSuccess.copy(0.15f) else RubidiumError.copy(0.12f))
                             .border(1.dp,
                                 if (relayActive) RubidiumSuccess.copy(0.5f) else RubidiumError.copy(0.4f),
                                 RoundedCornerShape(20.dp))
@@ -890,7 +698,7 @@ private fun HileMenu(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(RubidiumError.copy(0.15f))
+                        .background(RubidiumError.copy(0.12f))
                         .border(1.dp, RubidiumError.copy(0.4f), CircleShape)
                         .clickable { onClose() },
                     contentAlignment = Alignment.Center
@@ -914,7 +722,7 @@ private fun HileMenu(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50.dp))
-                            .background(if (sel) RubidiumSurfaceVar else Color.Transparent)
+                            .background(if (sel) RubidiumSurfaceRaised else Color.Transparent)
                             .border(1.dp,
                                 if (sel) RubidiumOutlineStrong else RubidiumOutline,
                                 RoundedCornerShape(50.dp))
@@ -934,6 +742,10 @@ private fun HileMenu(
                     ConfigSection()
                 } else if (section == MenuSection.FRIENDS) {
                     FriendsSection()
+                } else if (mods.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No modules yet", fontSize = 11.sp, color = RubidiumOnSurfaceDim)
+                    }
                 } else {
                     LazyColumn(
                         modifier = Modifier
@@ -953,613 +765,10 @@ private fun HileMenu(
 }
 
 
-/**
- * "Grid Menu" overlay style: same category tabs and module data as HileMenu,
- * but rendered as a centered card with modules laid out in a compact
- * multi-column grid instead of a single scrolling list — optimized for
- * portrait phone use (big tap targets, no nested horizontal columns like a
- * desktop client would use).
- */
-/**
- * "Grid Menu" — Horion tarzı: ekranın tamamını kaplayan, üstte 6 yatay
- * sekme (Combat/Movement/Visual/Misc/Friends/Config), altında seçili
- * kategorinin modülleri aşağı doğru akan, dokununca yerinde (Dialog
- * AÇMADAN) genişleyip ayarlarını gösteren kartlar halinde listelenir.
- * Tema sadece koyu siyah + açık mavi/lacivert (HileMenu'nün Rubidium
- * paletinden bilerek bağımsız).
- */
-private enum class GridCategory(val display: String, val category: ModuleCategory) {
-    COMBAT("Combat", ModuleCategory.COMBAT),
-    MOVEMENT("Movement", ModuleCategory.MOVEMENT),
-    VISUAL("Visual", ModuleCategory.VISUAL),
-    PLAYER("Player", ModuleCategory.PLAYER),
-    WORLD("World", ModuleCategory.WORLD),
-    MISC("Misc", ModuleCategory.MISC)
-}
-
-private val GridHeaderTop      = Color(0xFF333338)
-private val GridHeaderBottom   = Color(0xFF0A0A0B)
-private val GridPanelTop       = Color(0xFF1B1B1E)
-private val GridPanelBottom    = Color(0xFF0C0C0E)
-private val GridRowTopIdle     = Color(0xFF232326)
-private val GridRowBottomIdle  = Color(0xFF141416)
-private val GridRowTopOn       = Color(0xFF2E2E34)
-private val GridRowBottomOn    = Color(0xFF17181B)
-private val GridBorderIdle     = Color(0xFF3A3A40).copy(alpha = 0.55f)
-private val GridBorderOn       = Color(0xFFD8D8DE).copy(alpha = 0.65f)
-private val GridGlow           = Color(0xFFFFFFFF).copy(alpha = 0.06f)
-private val GridTextOn         = Color(0xFFFFFFFF)
-private val GridTextDim        = Color(0xFFE4E4E8)
-private val GridPlusBg         = Color(0xFF303034)
-private val GridStarOn         = Color(0xFFFFFFFF)
-private val GridStarOff        = Color(0xFF6E6E74)
-
-private object GridShortcuts {
-    private val _names = MutableStateFlow(setOf<String>())
-    val names: StateFlow<Set<String>> = _names.asStateFlow()
-
-    fun isOn(name: String) = name in _names.value
-
-    fun toggle(name: String) {
-        _names.value = if (name in _names.value) _names.value - name else _names.value + name
-    }
-}
-
-// Hangi modülün ayar penceresi ortada açık — GridModuleRow'un kendi local
-// "expanded" state'i yerine tek bir global tutucu: aynı anda sadece bir
-// modülün ayar kutusu ekranın ortasında görünsün istiyoruz (Horion/HileMenu
-// tarzı). Bir BaseModule referansı tutmak state restore gerektirmediği için
-// (overlay Service her zaman canlı) sorun değil.
-private object GridSettingsPopup {
-    var current by mutableStateOf<BaseModule?>(null)
-        private set
-
-    fun open(module: BaseModule) { current = module }
-    fun toggle(module: BaseModule) { current = if (current === module) null else module }
-    fun close() { current = null }
-}
-
-// GridSettingsPopup ile aynı desen: ModuleCategory kolonlarının dışında,
-// Config/Friends için yeni bir GridCategory kolonu AÇMADAN aynı sahte-Dialog
-// (Box üstü scrim + ortalanmış kart) mekanizmasını kullanan minik bir toggle.
-// Baba grid menüden Config/Friends sekmelerini kaldırmıştı (yer kaplıyordu);
-// bu obje o iki bölümü header'daki iki küçük ikondan popup olarak geri getirir.
-private enum class GridExtraSection { CONFIG, FRIENDS }
-
-private object GridExtraPopup {
-    var current by mutableStateOf<GridExtraSection?>(null)
-        private set
-
-    fun toggle(section: GridExtraSection) {
-        current = if (current == section) null else section
-    }
-    fun close() { current = null }
-}
-
-// Grid ızgarasının hücre/kolon boyutları — referans görseldeki gibi 5 kolonun
-// tek ekrana sığması için eskiye göre belirgin şekilde küçültüldü
-// (168dp -> 112dp kolon genişliği, daha küçük fontlar/padding).
-private val GridColumnWidth   = 112.dp
-private val GridColumnGap     = 8.dp
-private val GridOuterPadding  = 8.dp
-
-@Composable
-private fun GridMenu(
-    onClose           : () -> Unit,
-    moduleVersion     : Int,
-    onShortcutChanged : () -> Unit,
-    modifier          : Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-    ) {
-        val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
-        // Kolonlar artık her zaman açık (kendi expanded/collapse'ı yok) ve
-        // daha küçük satırlar kullanıyor, dolayısıyla maksimum liste
-        // yüksekliği de daha dar bir üst/alt boşlukla hesaplanabilir —
-        // bu da grid'in ekrana daha düzgün sığmasını sağlıyor.
-        // Header (Config/Friends ikonları) eklendiği için üstten pay ayrıldı.
-        val maxListHeight = (screenHeightDp - 96.dp - 34.dp).coerceAtLeast(120.dp)
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            GridExtraHeader()
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = GridOuterPadding, vertical = 10.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(GridColumnGap)
-            ) {
-                GridCategory.entries.forEach { gc ->
-                    val mods = remember(moduleVersion, gc) { ModuleManager.byCategory(gc.category) }
-                    GridCategoryColumn(
-                        title             = gc.display,
-                        mods              = mods,
-                        maxListHeight     = maxListHeight,
-                        onShortcutChanged = onShortcutChanged,
-                        onClose           = onClose
-                    )
-                }
-            }
-        }
-
-        // Ortada açılan modül ayarları kutusu. DİKKAT: burada bilinçli olarak
-        // androidx.compose.ui.window.Dialog KULLANILMIYOR — Dialog() kendi
-        // platform Window'unu (yeni bir android.view.Window) açar ve bunun
-        // için bir Activity Window gerekir; bu menü ise OverlayService (bir
-        // Service) tarafından WindowManager.addView ile eklenmiş TEK bir
-        // pencere içinde çalışıyor. Aynı sorunun daha önce ModuleCard'da
-        // (HileMenu tarafında) yaşanıp çözüldüğü koda bakınız. Onun yerine
-        // aynı Compose ağacının İÇİNDE, bu Box'ın en üst (son) child'ı olarak
-        // tam ekran bir scrim + ortalanmış bir kart çiziyoruz — görsel olarak
-        // tam bir Dialog gibi davranır ama ekstra pencere açmaz, bu yüzden
-        // service context'inde çökmez.
-        val popupModule = GridSettingsPopup.current
-        if (popupModule != null) {
-            ModuleSettingsPopup(
-                module            = popupModule,
-                onShortcutChanged = onShortcutChanged,
-                onDismiss         = { GridSettingsPopup.close() }
-            )
-        }
-
-        // Config/Friends popup'ı — aynı sahte-Dialog deseni, GridSettingsPopup
-        // ile aynı Box'ın en üstünde. İkisi aynı anda açılmaz (her ikisi de
-        // Grid* tıklamalarıyla kontrol ediliyor, tab değişmiyor).
-        val extraSection = GridExtraPopup.current
-        if (extraSection != null) {
-            GridExtraSectionPopup(
-                section   = extraSection,
-                onDismiss = { GridExtraPopup.close() }
-            )
-        }
-    }
-}
-
-@Composable
-private fun GridExtraHeader() {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = GridOuterPadding, vertical = 4.dp),
-        horizontalArrangement = Arrangement.End,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        GridExtraHeaderIcon(
-            label   = "\u2699",   // ⚙
-            active  = GridExtraPopup.current == GridExtraSection.CONFIG,
-            onClick = { GridExtraPopup.toggle(GridExtraSection.CONFIG) }
-        )
-        Spacer(modifier = Modifier.width(6.dp))
-        GridExtraHeaderIconCanvas(
-            active  = GridExtraPopup.current == GridExtraSection.FRIENDS,
-            onClick = { GridExtraPopup.toggle(GridExtraSection.FRIENDS) },
-            draw    = { color -> drawFriendsIcon(color) }
-        )
-    }
-}
-
-@Composable
-private fun GridExtraHeaderIcon(label: String, active: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (active) GridRowTopOn else GridRowTopIdle)
-            .border(1.dp, if (active) GridBorderOn else GridBorderIdle, RoundedCornerShape(7.dp))
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(label, fontSize = 13.sp, color = GridTextOn)
-    }
-}
-
-// FIX: Friends sekmesi eskiden "☺" (U+263A) emoji'siyle gösteriliyordu -
-// bu, sistem emoji fontuyla renkli/çocuksu bir yüz ikonu olarak render
-// oluyordu ve Config'in yanındaki sade ⚙ ile de tutarsız duruyordu. Emoji
-// glyph'e bağımlı olmayan, Canvas ile çizilen sade bir "iki kişi" (friends)
-// silüeti kullanıyoruz - tema rengini alıyor, cihazdan cihaza emoji fontuna
-// göre değişmiyor.
-@Composable
-private fun GridExtraHeaderIconCanvas(active: Boolean, onClick: () -> Unit, draw: DrawScope.(Color) -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (active) GridRowTopOn else GridRowTopIdle)
-            .border(1.dp, if (active) GridBorderOn else GridBorderIdle, RoundedCornerShape(7.dp))
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.size(15.dp)) {
-            draw(GridTextOn)
-        }
-    }
-}
-
-private fun DrawScope.drawFriendsIcon(color: Color) {
-    val w = size.width
-    val h = size.height
-    val headR = w * 0.17f
-
-    val backCx = w * 0.36f
-    val frontCx = w * 0.64f
-    val headCy = h * 0.30f
-
-    // Arkadaki kişi (soluk) - kısmen arkada kalıyor izlenimi için önce çizilir
-    val backColor = color.copy(alpha = 0.5f)
-    drawCircle(color = backColor, radius = headR * 0.92f, center = Offset(backCx, headCy * 0.95f))
-    drawArc(
-        color = backColor,
-        startAngle = 180f,
-        sweepAngle = 180f,
-        useCenter = true,
-        topLeft = Offset(backCx - headR, h * 0.52f),
-        size = Size(headR * 2f, h * 0.46f)
-    )
-
-    // Öndeki kişi (tam opak)
-    drawCircle(color = color, radius = headR, center = Offset(frontCx, headCy))
-    drawArc(
-        color = color,
-        startAngle = 180f,
-        sweepAngle = 180f,
-        useCenter = true,
-        topLeft = Offset(frontCx - headR * 1.15f, h * 0.56f),
-        size = Size(headR * 2.3f, h * 0.44f)
-    )
-}
-
-@Composable
-private fun GridExtraSectionPopup(section: GridExtraSection, onDismiss: () -> Unit) {
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
-    val maxPopupHeight = (screenHeightDp - 120.dp).coerceAtLeast(160.dp)
-    val title = when (section) {
-        GridExtraSection.CONFIG  -> "Config"
-        GridExtraSection.FRIENDS -> "Friends"
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
-            .pointerInput(section) { detectTapGestures { onDismiss() } },
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(min = 260.dp, max = 320.dp)
-                .heightIn(max = maxPopupHeight)
-                .shadow(10.dp, RoundedCornerShape(14.dp), ambientColor = GridGlow, spotColor = GridGlow)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Brush.verticalGradient(listOf(GridPanelTop, GridPanelBottom)))
-                .border(1.dp, GridBorderOn, RoundedCornerShape(14.dp))
-                .pointerInput(section) { detectTapGestures { } }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Brush.verticalGradient(listOf(GridHeaderTop, GridHeaderBottom)))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    title,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Black,
-                    color = GridTextOn,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    "\u2715",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = GridTextOn,
-                    modifier = Modifier
-                        .clickable { onDismiss() }
-                        .padding(4.dp)
-                )
-            }
-
-            Box(modifier = Modifier.fillMaxWidth().heightIn(max = maxPopupHeight - 44.dp)) {
-                when (section) {
-                    GridExtraSection.CONFIG  -> ConfigSection()
-                    GridExtraSection.FRIENDS -> FriendsSection()
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GridCategoryColumn(
-    title             : String,
-    mods              : List<BaseModule>,
-    maxListHeight     : androidx.compose.ui.unit.Dp,
-    onShortcutChanged : () -> Unit,
-    onClose           : () -> Unit = {}
-) {
-    var dragOffset by remember { mutableStateOf(Offset.Zero) }
-
-    Column(
-        modifier = Modifier
-            .width(GridColumnWidth)
-            .offset { IntOffset(dragOffset.x.roundToInt(), dragOffset.y.roundToInt()) }
-            .pointerInput(Unit) { detectTapGestures { /* touch event'i yut, dışarıya (onClose) geçirme */ } }
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .shadow(4.dp, RoundedCornerShape(10.dp), ambientColor = GridGlow, spotColor = GridGlow)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Brush.verticalGradient(listOf(GridHeaderTop, GridHeaderBottom)))
-                .border(1.dp, GridBorderIdle, RoundedCornerShape(10.dp))
-                .pointerInput(Unit) {
-                    detectDragGestures { change, drag ->
-                        change.consume()
-                        dragOffset += Offset(drag.x, drag.y)
-                    }
-                }
-                .padding(vertical = 7.dp, horizontal = 8.dp)
-        ) {
-            Text(
-                title,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Black,
-                color = GridTextOn,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.align(Alignment.Center)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(5.dp))
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxListHeight)
-                .shadow(5.dp, RoundedCornerShape(10.dp), ambientColor = GridGlow, spotColor = GridGlow)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Brush.verticalGradient(listOf(GridPanelTop, GridPanelBottom)))
-                .border(1.dp, GridBorderIdle, RoundedCornerShape(10.dp))
-        ) {
-            if (mods.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("Empty", fontSize = 9.sp, color = GridTextDim.copy(alpha = 0.5f))
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(5.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    mods.forEach { mod ->
-                        GridModuleRow(module = mod, onShortcutChanged = onShortcutChanged)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GridModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
-    var enabled by remember { mutableStateOf(module.isEnabled) }
-    val gridShortcutNames by GridShortcuts.names.collectAsState()
-    val isGridShortcut = module.name in gridShortcutNames
-    LaunchedEffect(module) { module.enabledFlow.collect { enabled = it } }
-
-    val hasSettings = module.settings.isNotEmpty()
-    val popupModule = GridSettingsPopup.current
-    val isPopupOpen = popupModule === module
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                if (enabled) 2.dp else 0.dp,
-                RoundedCornerShape(7.dp),
-                ambientColor = GridGlow,
-                spotColor = GridGlow
-            )
-            .clip(RoundedCornerShape(7.dp))
-            .background(
-                Brush.verticalGradient(
-                    if (enabled) listOf(GridRowTopOn, GridRowBottomOn)
-                    else listOf(GridRowTopIdle, GridRowBottomIdle)
-                )
-            )
-            .border(
-                1.dp,
-                if (isPopupOpen) GridStarOn else if (enabled) GridBorderOn else GridBorderIdle,
-                RoundedCornerShape(7.dp)
-            )
-            .clickable { ModuleManager.toggle(module); onShortcutChanged() }
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            module.name,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = GridTextOn,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                if (isGridShortcut) "\u2605" else "\u2606",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (isGridShortcut) GridStarOn else GridStarOff,
-                modifier = Modifier
-                    .clickable { GridShortcuts.toggle(module.name) }
-                    .padding(2.dp)
-            )
-            Box(
-                modifier = Modifier
-                    .size(14.dp)
-                    .then(
-                        if (hasSettings)
-                            Modifier.clickable { GridSettingsPopup.toggle(module) }
-                        else Modifier
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    if (isPopupOpen) "\u2212" else "+",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-            }
-        }
-    }
-}
-
-/**
- * Bir modülün ayarlarını ekranın ortasında, tam ekran karartılmış bir scrim
- * üzerinde gösteren kutu. Gerçek bir Dialog() DEĞİL — bkz. GridMenu
- * içindeki not: bu, mevcut Compose ağacının en üstüne çizilen normal bir
- * Box/Column'dur, bu yüzden Service tarafından eklenen overlay penceresinde
- * güvenle çalışır.
- */
-@Composable
-private fun ModuleSettingsPopup(
-    module            : BaseModule,
-    onShortcutChanged : () -> Unit,
-    onDismiss         : () -> Unit,
-    // Frame colors default to the grid's dark palette; other menus can pass
-    // themed values (the CS:GO window does) without duplicating the popup.
-    headerBrushTop    : Color = GridHeaderTop,
-    headerBrushBottom : Color = GridHeaderBottom,
-    panelBrushTop     : Color = GridPanelTop,
-    panelBrushBottom  : Color = GridPanelBottom,
-    borderColor       : Color = GridBorderOn,
-    glowColor         : Color = GridGlow,
-    titleColor        : Color = GridTextOn,
-    mutedColor        : Color = GridTextDim
-) {
-    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
-    val maxPopupHeight = (screenHeightDp - 120.dp).coerceAtLeast(160.dp)
-
-    // Scrim: dışarı tıklanınca kapansın, ama arkadaki grid'e tıklamayı
-    // sızdırmasın (pointerInput ile tüketiliyor zaten clickable üstünden).
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
-            .pointerInput(module) { detectTapGestures { onDismiss() } },
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(min = 220.dp, max = 300.dp)
-                .heightIn(max = maxPopupHeight)
-                .shadow(10.dp, RoundedCornerShape(14.dp), ambientColor = glowColor, spotColor = glowColor)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Brush.verticalGradient(listOf(panelBrushTop, panelBrushBottom)))
-                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-                // Kart içine tıklamalar dışarıdaki dismiss'i tetiklemesin.
-                .pointerInput(module) { detectTapGestures { } }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Brush.verticalGradient(listOf(headerBrushTop, headerBrushBottom)))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    module.name,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Black,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    "\u2715",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = titleColor,
-                    modifier = Modifier
-                        .clickable { onDismiss() }
-                        .padding(4.dp)
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (module.settings.isEmpty()) {
-                    Text("Bu modülde ayarlanabilir bir şey yok", fontSize = 11.sp, color = mutedColor)
-                } else {
-                    module.settings.forEach { s ->
-                        if (module is ComboShortcut && s.name == "Modules") return@forEach
-                        SettingRow(setting = s, onShortcutChanged = onShortcutChanged)
-                    }
-                    if (module is ComboShortcut) ComboShortcutPanel(module = module)
-                    if (module is CommandHelper) CommandHelperPanel(module = module, onShortcutChanged = onShortcutChanged)
-                }
-            }
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────
-// Horion tarzı tema — Grid menüsü bilerek Rubidium* renk paletinden bağımsız:
-// sadece koyu siyah + açık mavi/lacivert. HileMenu (yan panel) dokunulmadı.
+// Config / Friends sections (shared by both menus)
 // ─────────────────────────────────────────────────────────────────────────
-private val HorionBg            = Color(0xFF07090E)
-private val HorionSurface       = Color(0xFF0D111B)
-private val HorionSurfaceRaised = Color(0xFF141A28)
-private val HorionCardActive    = Color(0xFF122036)
-private val HorionOutline       = Color(0xFF1B2233)
-private val HorionOutlineStrong = Color(0xFF232B41)
-private val HorionAccent        = Color(0xFF4C9BFF)
-private val HorionAccentDim     = Color(0xFF4C9BFF).copy(alpha = 0.16f)
-private val HorionOnBg          = Color(0xFFE9EEFC)
-private val HorionOnBgDim       = Color(0xFF7E8AAD)
-private val HorionSuccess       = Color(0xFF3DDC84)
-private val HorionError         = Color(0xFFFF5C6C)
 
-/**
- * Grid menüsündeki modül kartı — Dialog() KULLANMAZ.
- *
- * FIX: eski GridModuleTile burada bir androidx.compose.ui.window.Dialog
- * açıyordu. Dialog(), altta bir Activity Window'u gerektirir; bu menü ise
- * OverlayService (bir Service, Activity değil) tarafından WindowManager ile
- * eklenen bir ComposeView içinde çalışıyor. Herhangi bir modülün ayar
- * ikonuna basılınca Dialog pencere oluşturmaya çalışıp çöküyordu — üstteki
- * tam ekran, dokunulabilir menü penceresi hâlâ takılı kaldığı için de ekranı
- * kilitliyordu. Çözüm: HileMenu'deki ModuleCard'da olduğu gibi ayarları yeni
- * bir pencere açmadan, aynı Compose ağacı içinde AnimatedVisibility ile
- * aşağı doğru açıp kapatıyoruz.
- */
 @Composable
 private fun ConfigSection() {
     val scope = rememberCoroutineScope()
@@ -1584,14 +793,17 @@ private fun ConfigSection() {
                 modifier = Modifier.weight(1f),
                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = RubidiumOnSurface),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor   = RubidiumAccent,
-                    unfocusedBorderColor = RubidiumOutline
+                    focusedBorderColor   = RubidiumAccentLight,
+                    unfocusedBorderColor = RubidiumOutlineStrong,
+                    focusedContainerColor   = RubidiumBackground,
+                    unfocusedContainerColor = RubidiumBackground
                 )
             )
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(RubidiumAccent)
+                    .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(8.dp))
                     .clickable {
                         val trimmed = newName.trim()
                         if (trimmed.isNotEmpty()) {
@@ -1601,7 +813,7 @@ private fun ConfigSection() {
                     }
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                Text("Save", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text("Save", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = RubidiumOnBackground)
             }
         }
 
@@ -1692,14 +904,17 @@ private fun FriendsSection() {
                 modifier = Modifier.weight(1f),
                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = RubidiumOnSurface),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor   = RubidiumAccent,
-                    unfocusedBorderColor = RubidiumOutline
+                    focusedBorderColor   = RubidiumAccentLight,
+                    unfocusedBorderColor = RubidiumOutlineStrong,
+                    focusedContainerColor   = RubidiumBackground,
+                    unfocusedContainerColor = RubidiumBackground
                 )
             )
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(RubidiumAccent)
+                    .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(8.dp))
                     .clickable {
                         val trimmed = newName.trim()
                         if (trimmed.isNotEmpty()) {
@@ -1710,7 +925,7 @@ private fun FriendsSection() {
                     }
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                Text("Add", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text("Add", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = RubidiumOnBackground)
             }
         }
 
@@ -1720,7 +935,7 @@ private fun FriendsSection() {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "${friends.size} friends • ignored by combat/movement modules",
+                "${friends.size} friends • never attacked by the client",
                 fontSize = 10.sp,
                 color = RubidiumOnSurfaceDim
             )
@@ -1783,6 +998,16 @@ private fun FriendRow(name: String, onRemove: () -> Unit) {
 }
 
 
+// ─────────────────────────────────────────────────────────────────────────
+// Module card + settings rows (Classic menu)
+// ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * Module card in the Classic menu — opens its settings in place. Dialog() is
+ * deliberately NOT used: Dialog() opens its own platform window and needs an
+ * Activity window, while this menu runs inside a window added by
+ * OverlayService (a Service) through WindowManager.addView.
+ */
 @Composable
 private fun ModuleCard(module: BaseModule, onShortcutChanged: () -> Unit) {
     var enabled  by remember { mutableStateOf(module.isEnabled) }
@@ -1796,7 +1021,7 @@ private fun ModuleCard(module: BaseModule, onShortcutChanged: () -> Unit) {
     }
     val borderColor = when {
         enabled -> RubidiumModuleActiveBorder
-        else    -> RubidiumOutline.copy(0.6f)
+        else    -> RubidiumOutlineStrong
     }
     val textColor = if (enabled) RubidiumModuleActiveText else RubidiumOnSurface
 
@@ -1831,9 +1056,9 @@ private fun ModuleCard(module: BaseModule, onShortcutChanged: () -> Unit) {
                 onCheckedChange = { ModuleManager.toggle(module); onShortcutChanged() },
                 colors = SwitchDefaults.colors(
                     checkedTrackColor   = RubidiumModuleActiveBorder,
-                    checkedThumbColor   = Color.White,
+                    checkedThumbColor   = RubidiumOnBackground,
                     uncheckedTrackColor = RubidiumOutlineStrong,
-                    uncheckedThumbColor = RubidiumOnSurfaceDim
+                    uncheckedThumbColor = RubidiumBackground
                 ),
                 modifier = Modifier
                     .scale(0.8f)
@@ -1855,19 +1080,12 @@ private fun ModuleCard(module: BaseModule, onShortcutChanged: () -> Unit) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0x22000000))
+                    .background(RubidiumBackground.copy(alpha = 0.6f))
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 module.settings.forEach { s ->
-                    if (module is ComboShortcut && s.name == "Modules") return@forEach
                     SettingRow(setting = s, onShortcutChanged = onShortcutChanged)
-                }
-                if (module is ComboShortcut) {
-                    ComboShortcutPanel(module = module)
-                }
-                if (module is CommandHelper) {
-                    CommandHelperPanel(module = module, onShortcutChanged = onShortcutChanged)
                 }
             }
         }
@@ -1908,15 +1126,14 @@ private fun SettingRow(setting: ModuleSetting<*>, onShortcutChanged: () -> Unit)
                         fontWeight = FontWeight.SemiBold)
                 }
                 // FIX (donma/çökme): steps = (max - min - 1) aralığı geniş olan
-                // ayarlarda (örn. Performance modülündeki staleEntityTimeoutMs:
-                // 5.000-120.000 -> ~115.000 step) Compose Slider'a on binlerce
-                // ayrık tık noktası veriyordu. Slider bunları hesaplayıp her
-                // recomposition'da çizmeye çalışınca ana thread'i kilitleyip
-                // ekranın donmasına/uygulamanın çökmesine yol açıyordu. Aralık
-                // küçükse (<= 100) ayrık adım tutmanın bir faydası var (elle
-                // hassas seçim), büyükse sürekli (steps = 0) sürgüye geçip
-                // değeri onValueChange'de zaten yuvarlıyoruz — görsel/işlevsel
-                // fark yok, performans riski sıfır.
+                // ayarlarda Compose Slider'a on binlerce ayrık tık noktası
+                // veriyordu. Slider bunları hesaplayıp her recomposition'da
+                // çizmeye çalışınca ana thread'i kilitleyip ekranın
+                // donmasına/uygulamanın çökmesine yol açıyordu. Aralık küçükse
+                // (<= 100) ayrık adım tutmanın bir faydası var (elle hassas
+                // seçim), büyükse sürekli (steps = 0) sürgüye geçip değeri
+                // onValueChange'de zaten yuvarlıyoruz — görsel/işlevsel fark
+                // yok, performans riski sıfır.
                 val rawSteps = setting.max - setting.min - 1
                 val steps = if (rawSteps in 1..100) rawSteps else 0
                 Slider(
@@ -1952,9 +1169,9 @@ private fun SettingRow(setting: ModuleSetting<*>, onShortcutChanged: () -> Unit)
                         onCheckedChange = { v = it; setting.value = it },
                         colors = SwitchDefaults.colors(
                             checkedTrackColor   = RubidiumAccent,
-                            checkedThumbColor   = Color.White,
+                            checkedThumbColor   = RubidiumOnBackground,
                             uncheckedTrackColor = RubidiumOutlineStrong,
-                            uncheckedThumbColor = RubidiumOnSurfaceDim
+                            uncheckedThumbColor = RubidiumBackground
                         )
                     )
                 }
@@ -1975,7 +1192,7 @@ private fun SettingRow(setting: ModuleSetting<*>, onShortcutChanged: () -> Unit)
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50.dp))
-                                .background(if (isSel) RubidiumSurfaceRaised else RubidiumSurface)
+                                .background(if (isSel) RubidiumSurfaceRaised else RubidiumBackground)
                                 .border(1.dp,
                                     if (isSel) RubidiumOutlineStrong else RubidiumOutline,
                                     RoundedCornerShape(50.dp))
@@ -1993,9 +1210,7 @@ private fun SettingRow(setting: ModuleSetting<*>, onShortcutChanged: () -> Unit)
                 }
             }
         }
-        is StringSetting -> if (setting.name == SchematicFilePicker.SETTING_NAME) {
-            SchematicFilePicker.Row(setting)
-        } else {
+        is StringSetting -> {
             var v by remember { mutableStateOf(setting.value) }
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -2011,303 +1226,15 @@ private fun SettingRow(setting: ModuleSetting<*>, onShortcutChanged: () -> Unit)
                     modifier = Modifier.weight(0.6f).height(40.dp),
                     textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, color = RubidiumOnSurface),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor   = RubidiumAccent,
-                        unfocusedBorderColor = RubidiumOutline
+                        focusedBorderColor   = RubidiumAccentLight,
+                        unfocusedBorderColor = RubidiumOutlineStrong,
+                        focusedContainerColor   = RubidiumBackground,
+                        unfocusedContainerColor = RubidiumBackground
                     )
                 )
             }
         }
         else -> {}
-    }
-}
-
-
-/** In-game schematic switcher, rendered in place of the File text field for
- *  the Schematica module (ClickGUI parity with the dashboard's Schematics tab,
- *  intentionally WITHOUT an import option — importing lives on the dashboard).
- *  A compact dropdown: current selection, tap to expand into the device's
- *  schematic list, tap a file to switch (module: re-toggle to apply). */
-private object SchematicFilePicker {
-    const val SETTING_NAME = "File (blank = newest)"
-
-    @Composable
-    fun Row(setting: StringSetting) {
-        val context = LocalContext.current
-        var expanded by remember { mutableStateOf(false) }
-        var cur by remember { mutableStateOf(setting.value) }
-        var files by remember { mutableStateOf<List<File>>(emptyList()) }
-
-        LaunchedEffect(expanded) {
-            if (expanded) {
-                files = SchematicLoader.list(SchematicLoader.resolveDir(context))
-                    .sortedBy { it.name.lowercase() }
-            }
-        }
-
-        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(setting.name, fontSize = 12.sp, color = RubidiumOnSurface,
-                    modifier = Modifier.weight(0.4f))
-                Row(
-                    Modifier.weight(0.6f).height(30.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(RubidiumSurfaceVar)
-                        .clickable { expanded = !expanded }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        if (cur.isBlank()) "auto (newest)" else cur,
-                        fontSize = 11.sp, color = RubidiumOnSurface, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(if (expanded) "\u25B2" else "\u25BC", fontSize = 8.sp, color = RubidiumOnSurfaceDim)
-                }
-            }
-            if (expanded) {
-                Column(
-                    Modifier.fillMaxWidth().heightIn(max = 160.dp).padding(top = 4.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(RubidiumSurface)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    @Composable
-                    fun PickRow(label: String, active: Boolean, onPick: () -> Unit) {
-                        Text(
-                            (if (active) "\u25CF  " else "\u25CB  ") + label,
-                            fontSize = 11.sp,
-                            color = if (active) RubidiumAccentLight else RubidiumOnSurface,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPick() }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
-                    }
-                    PickRow("auto (newest)", cur.isBlank()) { cur = ""; setting.value = ""; expanded = false }
-                    files.forEach { file ->
-                        PickRow(file.name, cur == file.name) { cur = file.name; setting.value = file.name; expanded = false }
-                    }
-                    if (files.isEmpty()) {
-                        Text(
-                            "no files yet —\nimport from the dashboard",
-                            fontSize = 10.sp, color = RubidiumOnSurfaceDim, textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth().padding(8.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ComboShortcutPanel(module: ComboShortcut) {
-    var selected by remember(module) {
-        mutableStateOf(
-            module.targets.value.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        )
-    }
-
-    val allModules = remember(module) {
-        ModuleCategory.values()
-            .flatMap { ModuleManager.byCategory(it) }
-            .distinctBy { it.name }
-            .filter { it.name != module.name }
-    }
-
-    HorizontalDivider(color = RubidiumOutline.copy(0.5f), modifier = Modifier.padding(vertical = 2.dp))
-    Text("Select modules", fontSize = 11.sp, color = RubidiumOnSurfaceDim)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 220.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        allModules.forEach { mod ->
-            val isChecked = mod.name in selected
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (isChecked) RubidiumSurface else Color.Transparent)
-                    .clickable {
-                        selected = if (isChecked) selected - mod.name else selected + mod.name
-                        module.targets.value = selected.joinToString(", ")
-                    }
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(14.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(if (isChecked) RubidiumAccent else Color.Transparent)
-                        .border(
-                            1.dp,
-                            if (isChecked) RubidiumAccent else RubidiumOutlineStrong,
-                            RoundedCornerShape(3.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (isChecked) {
-                        Text("✓", fontSize = 9.sp, color = Color.White, fontWeight = FontWeight.Bold)
-                    }
-                }
-                Text(
-                    mod.name,
-                    fontSize = 11.sp,
-                    color = RubidiumOnSurface.copy(alpha = if (isChecked) 1f else 0.7f),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    }
-
-    if (selected.isNotEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(RubidiumAccent)
-                .clickable {
-                    selected.forEach { name ->
-                        ModuleManager.byName(name)?.let { ModuleManager.enable(it) }
-                    }
-                }
-                .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                module.comboName.value.ifBlank { "Combo" },
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = RubidiumOnBackground
-            )
-        }
-    }
-}
-
-@Composable
-private fun CommandHelperPanel(module: CommandHelper, onShortcutChanged: () -> Unit) {
-    var entries by remember(module) { mutableStateOf(module.entries) }
-    var adding by remember(module) { mutableStateOf(false) }
-    var newEntry by remember(module) { mutableStateOf("") }
-
-    HorizontalDivider(color = RubidiumOutline.copy(0.5f), modifier = Modifier.padding(vertical = 2.dp))
-
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text("Saved commands", fontSize = 11.sp, color = RubidiumOnSurfaceDim)
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(RubidiumSurfaceRaised)
-                .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(6.dp))
-                .clickable { adding = !adding }
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Text(
-                if (adding) "×" else "+",
-                fontSize = 13.sp,
-                color = RubidiumAccentLight,
-                fontWeight = FontWeight.Bold
-            )
-        }
-    }
-
-    if (adding) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = newEntry,
-                onValueChange = { newEntry = it },
-                singleLine = true,
-                placeholder = { Text("/gamemode creative or a chat message", fontSize = 10.sp) },
-                modifier = Modifier.weight(1f).height(40.dp),
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, color = RubidiumOnSurface),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor   = RubidiumAccent,
-                    unfocusedBorderColor = RubidiumOutline
-                )
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(RubidiumAccent)
-                    .clickable {
-                        if (newEntry.isNotBlank()) {
-                            module.addEntry(newEntry)
-                            entries = module.entries
-                            newEntry = ""
-                            adding = false
-                            onShortcutChanged()
-                        }
-                    }
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                Text("Add", fontSize = 11.sp, color = RubidiumOnBackground, fontWeight = FontWeight.SemiBold)
-            }
-        }
-    }
-
-    if (entries.isNotEmpty()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 200.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            entries.forEach { entry ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(RubidiumSurface)
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        entry,
-                        fontSize = 11.sp,
-                        color = RubidiumOnSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { module.send(entry) }
-                    )
-                    Text(
-                        "×",
-                        fontSize = 13.sp,
-                        color = RubidiumOnSurfaceDim,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clickable {
-                                module.removeEntry(entry)
-                                entries = module.entries
-                                onShortcutChanged()
-                            }
-                            .padding(start = 8.dp)
-                    )
-                }
-            }
-        }
-    } else if (!adding) {
-        Text("No saved commands yet", fontSize = 10.sp, color = RubidiumOnSurfaceDim)
     }
 }
 
@@ -2352,8 +1279,7 @@ private fun MenuSearchHeader(
             Text(
                 "Search modules…",
                 fontSize = 10.sp,
-                color = RubidiumOnSurfaceDim,
-                fontFamily = FontFamily.Monospace
+                color = RubidiumOnSurfaceDim
             )
         },
         trailingIcon = if (query.isNotBlank()) {
@@ -2372,13 +1298,13 @@ private fun MenuSearchHeader(
         } else null,
         modifier = modifier.height(38.dp),
         textStyle = androidx.compose.ui.text.TextStyle(
-            fontSize = 11.sp, color = RubidiumOnSurface, fontFamily = FontFamily.Monospace
+            fontSize = 11.sp, color = RubidiumOnSurface
         ),
         colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor      = RubidiumAccent,
-            unfocusedBorderColor    = RubidiumOutline,
-            focusedContainerColor   = RubidiumBackground.copy(alpha = 0.6f),
-            unfocusedContainerColor = RubidiumBackground.copy(alpha = 0.6f)
+            focusedBorderColor      = RubidiumAccentLight,
+            unfocusedBorderColor    = RubidiumOutlineStrong,
+            focusedContainerColor   = RubidiumBackground,
+            unfocusedContainerColor = RubidiumBackground
         )
     )
 }
@@ -2408,7 +1334,7 @@ private fun ModuleSearchPanel(
         modifier = Modifier
             .fillMaxSize()
             .background(RubidiumBackground.copy(alpha = 0.9f))
-            .border(1.dp, RubidiumOutline.copy(alpha = 0.6f))
+            .border(1.dp, RubidiumOutline)
             .pointerInput(Unit) { detectTapGestures { } }
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
@@ -2416,7 +1342,6 @@ private fun ModuleSearchPanel(
             "${results.size} match${if (results.size == 1) "" else "es"}",
             fontSize = 10.sp,
             color = RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace,
             modifier = Modifier.padding(bottom = 6.dp)
         )
         if (results.isEmpty()) {
@@ -2445,10 +1370,10 @@ private fun SearchResultRow(module: BaseModule, onShortcutChanged: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(if (enabled) RubidiumSurfaceVar else RubidiumSurface)
+            .background(if (enabled) RubidiumModuleActive else RubidiumSurface)
             .border(
                 if (enabled) 1.5.dp else 1.dp,
-                if (enabled) RubidiumModuleActiveBorder else RubidiumOutline.copy(0.6f),
+                if (enabled) RubidiumModuleActiveBorder else RubidiumOutlineStrong,
                 RoundedCornerShape(10.dp)
             )
             .clickable { ModuleManager.toggle(module); onShortcutChanged() }
@@ -2460,7 +1385,7 @@ private fun SearchResultRow(module: BaseModule, onShortcutChanged: () -> Unit) {
             module.name,
             fontSize = 13.sp,
             fontWeight = if (enabled) FontWeight.Bold else FontWeight.Medium,
-            color = if (enabled) RubidiumOnBackground else RubidiumOnSurface,
+            color = if (enabled) RubidiumModuleActiveText else RubidiumOnSurface,
             modifier = Modifier.weight(1f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -2469,16 +1394,15 @@ private fun SearchResultRow(module: BaseModule, onShortcutChanged: () -> Unit) {
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(50.dp))
-                .background(RubidiumAccent.copy(0.14f))
-                .border(1.dp, RubidiumAccent.copy(0.45f), RoundedCornerShape(50.dp))
+                .background(RubidiumBackground)
+                .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(50.dp))
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Text(
                 module.category.displayName.uppercase(),
                 fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = RubidiumAccentLight,
-                fontFamily = FontFamily.Monospace
+                color = RubidiumAccentLight
             )
         }
         Switch(
@@ -2486,9 +1410,9 @@ private fun SearchResultRow(module: BaseModule, onShortcutChanged: () -> Unit) {
             onCheckedChange = { ModuleManager.toggle(module); onShortcutChanged() },
             colors = SwitchDefaults.colors(
                 checkedTrackColor   = RubidiumModuleActiveBorder,
-                checkedThumbColor   = Color.White,
+                checkedThumbColor   = RubidiumOnBackground,
                 uncheckedTrackColor = RubidiumOutlineStrong,
-                uncheckedThumbColor = RubidiumOnSurfaceDim
+                uncheckedThumbColor = RubidiumBackground
             ),
             modifier = Modifier.scale(0.8f).height(18.dp)
         )
@@ -2497,11 +1421,117 @@ private fun SearchResultRow(module: BaseModule, onShortcutChanged: () -> Unit) {
 
 
 // ─────────────────────────────────────────────────────────────────────────
+// Module settings popup — a service-safe fake Dialog: a full-screen scrim
+// plus a centred card drawn INSIDE the same Compose tree, so it works in a
+// window added by a Service (a real Dialog() would need an Activity window).
+// ─────────────────────────────────────────────────────────────────────────
+
+// Hangi modülün ayar penceresi ortada açık — tek bir global tutucu: aynı anda
+// sadece bir modülün ayar kutusu ekranın ortasında görünsün. Bir BaseModule
+// referansı tutmak state restore gerektirmediği için (overlay Service her
+// zaman canlı) sorun değil.
+private object SettingsPopupHost {
+    var current by mutableStateOf<BaseModule?>(null)
+        private set
+
+    fun open(module: BaseModule) { current = module }
+    fun toggle(module: BaseModule) { current = if (current === module) null else module }
+    fun close() { current = null }
+}
+
+@Composable
+private fun ModuleSettingsPopup(
+    module            : BaseModule,
+    onShortcutChanged : () -> Unit,
+    onDismiss         : () -> Unit,
+    // Frame colors default to the pastel palette; a menu can pass its own
+    // values (the CS:GO window does) without duplicating the popup.
+    headerBrushTop    : Color = RubidiumSurfaceVar,
+    headerBrushBottom : Color = RubidiumSurface,
+    panelBrushTop     : Color = RubidiumSurface,
+    panelBrushBottom  : Color = RubidiumBackground,
+    borderColor       : Color = RubidiumOutlineStrong,
+    glowColor         : Color = RubidiumAccent.copy(alpha = 0.35f),
+    titleColor        : Color = RubidiumOnBackground,
+    mutedColor        : Color = RubidiumOnSurfaceDim
+) {
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val maxPopupHeight = (screenHeightDp - 120.dp).coerceAtLeast(160.dp)
+
+    // Scrim: dışarı tıklanınca kapansın, ama arkadaki menüye tıklamayı
+    // sızdırmasın (pointerInput ile tüketiliyor zaten clickable üstünden).
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RubidiumOnBackground.copy(alpha = 0.45f))
+            .pointerInput(module) { detectTapGestures { onDismiss() } },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 220.dp, max = 300.dp)
+                .heightIn(max = maxPopupHeight)
+                .shadow(10.dp, RoundedCornerShape(14.dp), ambientColor = glowColor, spotColor = glowColor)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Brush.verticalGradient(listOf(panelBrushTop, panelBrushBottom)))
+                .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+                // Kart içine tıklamalar dışarıdaki dismiss'i tetiklemesin.
+                .pointerInput(module) { detectTapGestures { } }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(headerBrushTop, headerBrushBottom)))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    module.name,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "\u2715",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = titleColor,
+                    modifier = Modifier
+                        .clickable { onDismiss() }
+                        .padding(4.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (module.settings.isEmpty()) {
+                    Text("This module has no settings", fontSize = 11.sp, color = mutedColor)
+                } else {
+                    module.settings.forEach { s ->
+                        SettingRow(setting = s, onShortcutChanged = onShortcutChanged)
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────
 // CS:GO style click GUI — layout idea follows WClient's OverlayClickGUI
 // (centered window, category tab sidebar, module rows), restyled to the
-// Rubidium/Catppuccin theme. Own in-window module search, plus the Config
-// and Friends sections from the classic menu as sidebar tabs. Settings
-// reuse a themed variant of the grid's service-safe popup.
+// pastel-yellow theme. Own in-window module search, plus the Config and
+// Friends sections from the classic menu as sidebar tabs. Settings reuse
+// the service-safe popup above.
 // ─────────────────────────────────────────────────────────────────────────
 private enum class CsgoTab(val display: String, val category: ModuleCategory?) {
     COMBAT("Combat", ModuleCategory.COMBAT),
@@ -2520,10 +1550,10 @@ private fun CsgoSidebarTab(label: String, selected: Boolean, onClick: () -> Unit
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .background(if (selected) RubidiumAccent.copy(0.16f) else Color.Transparent)
+            .background(if (selected) RubidiumAccent.copy(0.45f) else Color.Transparent)
             .border(
                 1.dp,
-                if (selected) RubidiumAccent.copy(0.55f) else Color.Transparent,
+                if (selected) RubidiumOutlineStrong else Color.Transparent,
                 RoundedCornerShape(6.dp)
             )
             .clickable { onClick() }
@@ -2533,8 +1563,7 @@ private fun CsgoSidebarTab(label: String, selected: Boolean, onClick: () -> Unit
             label.uppercase(),
             fontSize = 10.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) RubidiumAccentLight else RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace,
+            color = if (selected) RubidiumOnBackground else RubidiumOnSurfaceDim,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -2566,7 +1595,7 @@ private fun CsgoMenu(
                 .height(winH)
                 .shadow(12.dp, RoundedCornerShape(14.dp))
                 .clip(RoundedCornerShape(14.dp))
-                .background(RubidiumBackground.copy(alpha = 0.94f))
+                .background(RubidiumBackground.copy(alpha = 0.97f))
                 .border(1.dp, RubidiumOutlineStrong, RoundedCornerShape(14.dp))
                 // Panel taps must not close the menu (root closes on outside taps).
                 .pointerInput(Unit) { detectTapGestures { } }
@@ -2584,15 +1613,14 @@ private fun CsgoMenu(
                 Text(
                     "ECLIENT",
                     fontSize = 15.sp,
-                    fontWeight = FontWeight.Black,
-                    color = RubidiumAccentLight,
-                    fontFamily = FontFamily.Monospace
+                    fontWeight = FontWeight.ExtraBold,
+                    color = RubidiumAccentLight
                 )
                 MenuSearchHeader(
                     query = searchQuery,
                     onQueryChange = { q ->
                         searchQuery = q
-                        if (q.isNotBlank()) GridSettingsPopup.close()
+                        if (q.isNotBlank()) SettingsPopupHost.close()
                     },
                     modifier = Modifier.weight(1f)
                 )
@@ -2600,7 +1628,7 @@ private fun CsgoMenu(
                     modifier = Modifier
                         .size(26.dp)
                         .clip(CircleShape)
-                        .background(RubidiumError.copy(0.15f))
+                        .background(RubidiumError.copy(0.12f))
                         .border(1.dp, RubidiumError.copy(0.4f), CircleShape)
                         .clickable { onClose() },
                     contentAlignment = Alignment.Center
@@ -2626,7 +1654,7 @@ private fun CsgoMenu(
                                 .width(92.dp)
                                 .fillMaxHeight()
                                 .background(RubidiumSurfaceVar.copy(alpha = 0.55f))
-                                .border(1.dp, RubidiumOutline.copy(0.6f))
+                                .border(1.dp, RubidiumOutline)
                                 .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 6.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -2635,7 +1663,7 @@ private fun CsgoMenu(
                                 if (t == CsgoTab.CONFIG) {
                                     // Divider separates module categories from sections
                                     HorizontalDivider(
-                                        color = RubidiumOutline.copy(0.7f),
+                                        color = RubidiumOutlineStrong,
                                         modifier = Modifier.padding(vertical = 3.dp)
                                     )
                                 }
@@ -2666,21 +1694,19 @@ private fun CsgoMenu(
                                     Text(
                                         tab.display.uppercase(),
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = RubidiumOnBackground,
-                                        fontFamily = FontFamily.Monospace
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = RubidiumOnBackground
                                     )
                                     Text(
                                         "${mods.size} modules",
                                         fontSize = 9.sp,
-                                        color = RubidiumOnSurfaceDim,
-                                        fontFamily = FontFamily.Monospace
+                                        color = RubidiumOnSurfaceDim
                                     )
                                 }
 
                                 if (mods.isEmpty()) {
                                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text("Empty", fontSize = 10.sp, color = RubidiumOnSurfaceDim)
+                                        Text("No modules yet", fontSize = 10.sp, color = RubidiumOnSurfaceDim)
                                     }
                                 } else {
                                     LazyColumn(
@@ -2699,19 +1725,19 @@ private fun CsgoMenu(
             }
         }
 
-        // Module settings popup — grid's service-safe fake-Dialog, themed to match.
-        val popupModule = GridSettingsPopup.current
+        // Module settings popup — service-safe fake-Dialog, themed to match.
+        val popupModule = SettingsPopupHost.current
         if (popupModule != null) {
             ModuleSettingsPopup(
                 module            = popupModule,
                 onShortcutChanged = onShortcutChanged,
-                onDismiss         = { GridSettingsPopup.close() },
+                onDismiss         = { SettingsPopupHost.close() },
                 headerBrushTop    = RubidiumSurfaceVar,
                 headerBrushBottom = RubidiumSurface,
                 panelBrushTop     = RubidiumBackground,
                 panelBrushBottom  = RubidiumSurface,
-                borderColor       = RubidiumAccent.copy(0.5f),
-                glowColor         = RubidiumAccent.copy(0.08f),
+                borderColor       = RubidiumOutlineStrong,
+                glowColor         = RubidiumAccent.copy(alpha = 0.35f),
                 titleColor        = RubidiumOnBackground,
                 mutedColor        = RubidiumOnSurfaceDim
             )
@@ -2722,7 +1748,7 @@ private fun CsgoMenu(
 @Composable
 private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
     var enabled by remember { mutableStateOf(module.isEnabled) }
-    val popupModule  = GridSettingsPopup.current
+    val popupModule  = SettingsPopupHost.current
     val isPopupOpen  = popupModule === module
     LaunchedEffect(module) { module.enabledFlow.collect { enabled = it } }
 
@@ -2732,8 +1758,8 @@ private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
             .clip(RoundedCornerShape(6.dp))
             .background(
                 when {
-                    isPopupOpen -> RubidiumAccent.copy(0.24f)
-                    enabled     -> RubidiumAccent.copy(0.16f)
+                    isPopupOpen -> RubidiumAccent.copy(0.45f)
+                    enabled     -> RubidiumModuleActive
                     else        -> RubidiumSurface
                 }
             )
@@ -2741,8 +1767,8 @@ private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
                 1.dp,
                 when {
                     isPopupOpen -> RubidiumAccentLight
-                    enabled     -> RubidiumAccent.copy(0.6f)
-                    else        -> RubidiumOutline.copy(0.6f)
+                    enabled     -> RubidiumModuleActiveBorder
+                    else        -> RubidiumOutlineStrong
                 },
                 RoundedCornerShape(6.dp)
             )
@@ -2755,7 +1781,7 @@ private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
             module.name,
             fontSize = 12.sp,
             fontWeight = if (enabled) FontWeight.Bold else FontWeight.Medium,
-            color = if (enabled) RubidiumOnBackground else RubidiumOnSurfaceDim,
+            color = if (enabled) RubidiumModuleActiveText else RubidiumOnSurface,
             modifier = Modifier.weight(1f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -2766,16 +1792,15 @@ private fun CsgoModuleRow(module: BaseModule, onShortcutChanged: () -> Unit) {
                 fontSize = 12.sp,
                 color = RubidiumOnSurfaceDim,
                 modifier = Modifier
-                    .clickable { GridSettingsPopup.toggle(module) }
+                    .clickable { SettingsPopupHost.toggle(module) }
                     .padding(2.dp)
             )
         }
         Text(
             if (enabled) "ON" else "OFF",
             fontSize = 10.sp,
-            fontWeight = FontWeight.Black,
-            fontFamily = FontFamily.Monospace,
-            color = if (enabled) RubidiumAccentLight else RubidiumOnSurfaceDim.copy(0.5f)
+            fontWeight = FontWeight.ExtraBold,
+            color = if (enabled) RubidiumAccentLight else RubidiumOnSurfaceDim
         )
     }
 }

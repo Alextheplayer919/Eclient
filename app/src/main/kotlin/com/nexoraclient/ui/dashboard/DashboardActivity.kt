@@ -2,14 +2,9 @@ package com.rubidiumclient.ui.dashboard
 
 import android.content.Context
 import com.rubidiumclient.core.schem.SchematicLoader
-import com.rubidiumclient.module.ModuleManager
-import com.rubidiumclient.module.ModuleSetting
 import java.io.File
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -49,7 +44,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -61,9 +55,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,11 +115,10 @@ private object SelectedAppStore {
     }
 }
 
-/** The two overlay HUD layouts the user can pick between in Settings. Only the
- *  preference is stored here for now — OverlayService doesn't read it yet. */
+/** The overlay HUD layouts the user can pick between in Settings. OverlayService
+ *  reads this to decide which ClickGUI to open. */
 enum class OverlayUiStyle(val label: String, val description: String) {
-    CLASSIC("Classic", "Classic"),
-    GRID("Grid Menu", "Grid"),
+    CLASSIC("Classic", "Side panel"),
     CSGO("CS:GO", "Windowed click GUI")
 }
 
@@ -291,6 +282,12 @@ class DashboardActivity : ComponentActivity() {
     }
 
     private fun stopRelay() {
+        // Kill the overlay FIRST. It is the only part of the teardown the user
+        // can see, so it must not depend on anything below throwing or hanging:
+        // a session shutdown that stalls used to leave the click GUI floating
+        // on screen, which read as "disconnect does nothing".
+        OverlayService.stop(this)
+
         // SessionManager.stop() now updates state immediately and does the heavy
         // Netty shutdown work on its own background scope (see SessionManager.kt),
         // so it doesn't block the main thread here; no need to wrap it in
@@ -298,7 +295,6 @@ class DashboardActivity : ComponentActivity() {
         SessionManager.stop()
         PacketEventBus.clear()
         EntityTracker.reset()
-        OverlayService.stop(this)
     }
 
     override fun onDestroy() {
@@ -498,7 +494,7 @@ private fun ScreenHeader(
         fontSize = 28.sp,
         fontWeight = FontWeight.Bold,
         color = RubidiumOnBackground,
-        fontFamily = FontFamily.Monospace
+        fontFamily = JetBrainsMono
     )
     if (subtitle != null) {
         Spacer(Modifier.height(2.dp))
@@ -506,7 +502,7 @@ private fun ScreenHeader(
             subtitle,
             fontSize = 12.sp,
             color = RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace
+            fontFamily = JetBrainsMono
         )
     }
     Spacer(Modifier.height(20.dp))
@@ -522,7 +518,7 @@ private fun DashboardHeader(title: String) {
         fontSize = 24.sp,
         fontWeight = FontWeight.Bold,
         color = RubidiumOnBackground,
-        fontFamily = FontFamily.Monospace,
+        fontFamily = JetBrainsMono,
         maxLines = 1,
         softWrap = false,
         overflow = TextOverflow.Visible
@@ -682,7 +678,7 @@ private fun SelectedApplicationCard(packageName: String, onClick: () -> Unit) {
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             color = RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace
+            fontFamily = JetBrainsMono
         )
         Spacer(Modifier.height(7.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -703,7 +699,7 @@ private fun SelectedApplicationCard(packageName: String, onClick: () -> Unit) {
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = RubidiumOnSurface,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -711,12 +707,12 @@ private fun SelectedApplicationCard(packageName: String, onClick: () -> Unit) {
                     packageName,
                     fontSize = 10.sp,
                     color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text("Change ›", fontSize = 11.sp, color = RubidiumAccentLight, fontFamily = FontFamily.Monospace)
+            Text("Change ›", fontSize = 11.sp, color = RubidiumAccentLight, fontFamily = JetBrainsMono)
         }
         if (version != null) {
             Spacer(Modifier.height(6.dp))
@@ -724,7 +720,7 @@ private fun SelectedApplicationCard(packageName: String, onClick: () -> Unit) {
                 "Current: v$version",
                 fontSize = 11.sp,
                 color = RubidiumOnSurfaceDim,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
         }
     }
@@ -745,7 +741,7 @@ private fun SelectedServerCard(host: String, port: Int, onClick: () -> Unit) {
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             color = RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace
+            fontFamily = JetBrainsMono
         )
         Spacer(Modifier.height(7.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -762,7 +758,7 @@ private fun SelectedServerCard(host: String, port: Int, onClick: () -> Unit) {
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = RubidiumOnSurface,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -770,12 +766,12 @@ private fun SelectedServerCard(host: String, port: Int, onClick: () -> Unit) {
                     "Port: $port",
                     fontSize = 10.sp,
                     color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text("Change ›", fontSize = 11.sp, color = RubidiumAccentLight, fontFamily = FontFamily.Monospace)
+            Text("Change ›", fontSize = 11.sp, color = RubidiumAccentLight, fontFamily = JetBrainsMono)
         }
     }
 }
@@ -806,7 +802,7 @@ private fun AppPickerScreen(
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = RubidiumOnBackground,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
         }
         Spacer(Modifier.height(16.dp))
@@ -815,15 +811,15 @@ private fun AppPickerScreen(
             value = query,
             onValueChange = { query = it },
             singleLine = true,
-            placeholder = { Text("Search for applications", fontFamily = FontFamily.Monospace, fontSize = 14.sp) },
+            placeholder = { Text("Search for applications", fontFamily = JetBrainsMono, fontSize = 14.sp) },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(999.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = RubidiumAccent,
+                focusedBorderColor = RubidiumAccentLight,
                 unfocusedBorderColor = RubidiumOutlineStrong,
                 cursorColor = RubidiumAccentLight
             ),
-            textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, color = RubidiumOnBackground)
+            textStyle = LocalTextStyle.current.copy(fontFamily = JetBrainsMono, color = RubidiumOnBackground)
         )
         Spacer(Modifier.height(16.dp))
 
@@ -864,7 +860,7 @@ private fun AppPickerRow(app: InstalledAppInfo, onClick: () -> Unit) {
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = RubidiumOnBackground,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = JetBrainsMono,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -872,7 +868,7 @@ private fun AppPickerRow(app: InstalledAppInfo, onClick: () -> Unit) {
                 app.packageName,
                 fontSize = 12.sp,
                 color = RubidiumOnSurfaceDim,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = JetBrainsMono,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -898,7 +894,7 @@ private fun DashboardWarningBanner(message: String, onClick: () -> Unit) {
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = RubidiumOnSurface,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = JetBrainsMono,
             modifier = Modifier.weight(1f)
         )
     }
@@ -930,7 +926,7 @@ private fun ConnectedBanner(onLaunchApp: () -> Unit) {
             "Connected to MITM proxy",
             fontSize = 15.sp,
             color = RubidiumOnSurface,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = JetBrainsMono,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false)
@@ -945,7 +941,7 @@ private fun ConnectedBanner(onLaunchApp: () -> Unit) {
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = RubidiumAccent,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = JetBrainsMono,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier
@@ -974,7 +970,7 @@ private fun AccountsTab(
                 Text(
                     "No accounts yet.\nTap + to sign in with Microsoft.",
                     color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
@@ -1025,7 +1021,7 @@ private fun AccountRow(
                 Text(
                     account.gamertag,
                     color = RubidiumOnBackground,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -1034,7 +1030,7 @@ private fun AccountRow(
                 Text(
                     if (account.isExpired()) "Token expired — will refresh" else "Signed in",
                     color = if (account.isExpired()) RubidiumWarning else RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontSize = 11.sp
                 )
             }
@@ -1093,7 +1089,7 @@ private fun ConfigTab() {
     Column(modifier = Modifier.fillMaxSize()) {
         ScreenHeader(title = "Configs") {
             TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) }) {
-                Text("Import", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Import", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
             Spacer(Modifier.width(8.dp))
             AddIconButton(onClick = { showSaveDialog = true })
@@ -1107,7 +1103,7 @@ private fun ConfigTab() {
                 Text(
                     "No saved profiles.\nTap + to save current settings.",
                     color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
@@ -1137,23 +1133,23 @@ private fun ConfigTab() {
     if (showSaveDialog) {
         AlertDialog(
             onDismissRequest = { showSaveDialog = false },
-            title = { Text("Save Profile", fontFamily = FontFamily.Monospace) },
+            title = { Text("Save Profile", fontFamily = JetBrainsMono) },
             text = {
                 OutlinedTextField(
                     value = newProfileName,
                     onValueChange = { newProfileName = it },
-                    label = { Text("Profile Name", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                    label = { Text("Profile Name", fontFamily = JetBrainsMono, fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(6.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = RubidiumAccent,
+                        focusedBorderColor = RubidiumAccentLight,
                         unfocusedBorderColor = RubidiumOutlineStrong,
                         focusedLabelColor = RubidiumAccentLight,
                         cursorColor = RubidiumAccentLight
                     ),
                     textStyle = LocalTextStyle.current.copy(
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = JetBrainsMono,
                         color = RubidiumOnBackground
                     )
                 )
@@ -1171,12 +1167,12 @@ private fun ConfigTab() {
                     shape = RoundedCornerShape(6.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = RubidiumAccent)
                 ) {
-                    Text("Save", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("Save", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showSaveDialog = false; newProfileName = "" }) {
-                    Text("Cancel", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                    Text("Cancel", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
                 }
             },
             containerColor = RubidiumSurface,
@@ -1193,32 +1189,15 @@ private fun SchematicsTab() {
     var files by remember { mutableStateOf<List<File>>(emptyList()) }
     var dirPath by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
-    val settingName = "File (blank = newest)"
 
-    fun readSelected(): String = runCatching {
-        @Suppress("UNCHECKED_CAST")
-        (ModuleManager.getAll().firstOrNull { it.name == "Schematica" }
-            ?.getSetting(settingName) as? ModuleSetting<String>)?.value ?: ""
-    }.getOrDefault("")
-
-    var selected by remember { mutableStateOf("") }
-
-    fun select(name: String) {
-        runCatching {
-            @Suppress("UNCHECKED_CAST")
-            (ModuleManager.getAll().firstOrNull { it.name == "Schematica" }
-                ?.getSetting(settingName) as? ModuleSetting<String>)?.value = name
-        }
-        selected = name
-        status = if (name.isBlank()) "Auto (newest) selected — re-toggle Schematica to apply"
-                 else "Selected $name — re-toggle Schematica to apply"
-    }
-
+    // The Schematica module used to own the "which file is active" setting
+    // that this tab wrote to. With the modules removed the tab is a plain
+    // schematic file manager again (import / refresh / delete); the loader in
+    // core/schem is untouched and still available to new modules.
     fun refresh() {
         val dir = SchematicLoader.resolveDir(context)
         dirPath = dir.absolutePath
         files = SchematicLoader.list(dir).sortedBy { it.name.lowercase() }
-        selected = readSelected()
     }
 
     val importLauncher = rememberLauncherForActivityResult(
@@ -1255,11 +1234,11 @@ private fun SchematicsTab() {
     Column(modifier = Modifier.fillMaxSize()) {
         ScreenHeader(title = "Schematics") {
             TextButton(onClick = { importLauncher.launch(arrayOf("*/*")) }) {
-                Text("Import", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Import", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
             Spacer(Modifier.width(8.dp))
             TextButton(onClick = { refresh() }) {
-                Text("Refresh", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Refresh", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
         }
 
@@ -1267,7 +1246,7 @@ private fun SchematicsTab() {
             Text(
                 status,
                 color = RubidiumAccentLight,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = JetBrainsMono,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
@@ -1275,15 +1254,15 @@ private fun SchematicsTab() {
 
         @Composable
         fun SchematicRow(
-            title: String, subtitle: String, active: Boolean,
-            onClick: () -> Unit, onDelete: (() -> Unit)?
+            title: String, subtitle: String,
+            onDelete: () -> Unit
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
-                    .background(if (active) RubidiumSurfaceVar else RubidiumSurface)
-                    .clickable { onClick() }
+                    .background(RubidiumSurface)
+                    .border(1.dp, RubidiumOutline, RoundedCornerShape(8.dp))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1291,33 +1270,26 @@ private fun SchematicsTab() {
                     Text(
                         title,
                         color = RubidiumOnBackground,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                        fontFamily = JetBrainsMono,
+                        fontSize = 13.sp
                     )
                     Text(
                         subtitle,
                         color = RubidiumOnSurfaceDim,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = JetBrainsMono,
                         fontSize = 11.sp
                     )
                 }
-                if (active) {
-                    Text("ACTIVE", color = RubidiumAccentLight, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
-                    Spacer(Modifier.width(10.dp))
-                }
-                if (onDelete != null) {
-                    Text(
-                        "Delete",
-                        color = RubidiumOnSurfaceDim,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onDelete() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                Text(
+                    "Delete",
+                    color = RubidiumError,
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onDelete() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
             }
         }
 
@@ -1326,22 +1298,13 @@ private fun SchematicsTab() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SchematicRow(
-                title = "Newest file (auto)",
-                subtitle = "Schematica loads the newest file in the folder",
-                active = selected.isBlank(),
-                onClick = { select("") },
-                onDelete = null
-            )
             files.forEach { f ->
                 SchematicRow(
                     title = f.name,
                     subtitle = "${f.extension.uppercase()} · ${f.length() / 1024} KB",
-                    active = selected.equals(f.name, ignoreCase = false),
-                    onClick = { select(f.name) },
                     onDelete = {
                         runCatching { f.delete() }
-                        if (selected == f.name) select("")
+                        status = "Deleted ${f.name}"
                         refresh()
                     }
                 )
@@ -1351,7 +1314,7 @@ private fun SchematicsTab() {
                 Text(
                     "No schematics yet.\nTap Import to add .mcstructure / .schem /\n.schematic / .litematic files.",
                     color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
@@ -1362,7 +1325,7 @@ private fun SchematicsTab() {
         Text(
             "Folder: $dirPath",
             color = RubidiumOnSurfaceDim,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = JetBrainsMono,
             fontSize = 10.sp,
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
             maxLines = 1
@@ -1430,7 +1393,7 @@ private fun SettingsSectionLabel(text: String) {
         fontWeight = FontWeight.Bold,
         letterSpacing = 1.sp,
         color = RubidiumOnSurfaceDim,
-        fontFamily = FontFamily.Monospace
+        fontFamily = JetBrainsMono
     )
 }
 
@@ -1467,13 +1430,13 @@ private fun UiStyleOption(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = RubidiumOnSurface,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
             Text(
                 style.description,
                 fontSize = 11.sp,
                 color = RubidiumOnSurfaceDim,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
         }
     }
@@ -1509,16 +1472,16 @@ private fun SettingsLinkRow(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = RubidiumOnSurface,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
             Text(
                 subtitle,
                 fontSize = 11.sp,
                 color = RubidiumOnSurfaceDim,
-                fontFamily = FontFamily.Monospace
+                fontFamily = JetBrainsMono
             )
         }
-        Text("›", fontSize = 18.sp, color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+        Text("›", fontSize = 18.sp, color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
     }
 }
 
@@ -1542,7 +1505,7 @@ private fun ProfileRow(
         Text(
             name,
             color = RubidiumOnBackground,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = JetBrainsMono,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
@@ -1555,21 +1518,21 @@ private fun ProfileRow(
                 shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = RubidiumAccentLight)
             ) {
-                Text("Load", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Load", fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
             TextButton(
                 onClick = onExport,
                 shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = RubidiumOnSurfaceDim)
             ) {
-                Text("Export", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Export", fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
             TextButton(
                 onClick = onDelete,
                 shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = RubidiumError)
             ) {
-                Text("Delete", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text("Delete", fontFamily = JetBrainsMono, fontSize = 12.sp)
             }
         }
     }
@@ -1583,7 +1546,7 @@ private fun InactiveNotice() {
         .padding(14.dp)
     ) {
         Text("This section is not active yet.", fontSize = 11.sp,
-            color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+            color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
     }
 }
 
@@ -1593,7 +1556,7 @@ private fun BottomTabBar(current: DashTab, onSelect: (DashTab) -> Unit) {
     Column {
         HorizontalDivider(color = RubidiumOutline)
         Row(
-            modifier = Modifier.fillMaxWidth().background(Color.Black)
+            modifier = Modifier.fillMaxWidth().background(RubidiumSurface)
                 .navigationBarsPadding()
                 .padding(vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1656,7 +1619,7 @@ private fun TabItem(
         if (selected) {
             Spacer(Modifier.height(4.dp))
             Text(
-                label, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                label, fontSize = 11.sp, fontFamily = JetBrainsMono,
                 fontWeight = FontWeight.SemiBold, color = RubidiumAccentLight
             )
         }
@@ -1669,7 +1632,7 @@ private fun ConnectButton(running: Boolean, onToggle: () -> Unit) {
         targetValue   = if (running) RubidiumAccent else RubidiumConnectIdle,
         animationSpec = tween(300), label = "btnColor"
     )
-    val contentColor = if (running) Color.White else RubidiumOnBackground
+    val contentColor = RubidiumOnBackground
     Button(
         onClick        = onToggle,
         shape          = RoundedCornerShape(50),
@@ -1683,7 +1646,7 @@ private fun ConnectButton(running: Boolean, onToggle: () -> Unit) {
         Text(
             if (running) "Disconnect" else "Connect",
             fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace, color = contentColor
+            fontFamily = JetBrainsMono, color = contentColor
         )
     }
 }
@@ -1725,18 +1688,18 @@ private fun ServerSettingsPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("TARGET SERVER", fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                    color = RubidiumOnBackground, fontFamily = FontFamily.Monospace)
+                    color = RubidiumOnBackground, fontFamily = JetBrainsMono)
                 Text("CLOSE", fontSize = 10.sp, color = RubidiumOnSurfaceDim,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     modifier = Modifier.clickable { onDismiss() })
             }
             HorizontalDivider(color = RubidiumOutline)
 
             Text("NEARBY LAN WORLDS", fontSize = 10.sp,
-                color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
             if (lanServers.isEmpty()) {
                 Text("Searching your network for LAN worlds…", fontSize = 10.sp,
-                    color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                    color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
             } else {
                 Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     lanServers.forEach { s ->
@@ -1748,33 +1711,33 @@ private fun ServerSettingsPanel(
 
             OutlinedTextField(
                 value = hostInput, onValueChange = { hostInput = it },
-                label = { Text("Server Address", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                label = { Text("Server Address", fontFamily = JetBrainsMono, fontSize = 12.sp) },
                 singleLine = true, modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(6.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = RubidiumAccent, unfocusedBorderColor = RubidiumOutlineStrong,
+                    focusedBorderColor = RubidiumAccentLight, unfocusedBorderColor = RubidiumOutlineStrong,
                     focusedLabelColor = RubidiumAccentLight, cursorColor = RubidiumAccentLight),
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, color = RubidiumOnBackground)
+                textStyle = LocalTextStyle.current.copy(fontFamily = JetBrainsMono, color = RubidiumOnBackground)
             )
             OutlinedTextField(
                 value = portInput,
                 onValueChange = { portInput = it; portError = it.toIntOrNull()?.let { p -> p < 1 || p > 65535 } ?: true },
-                label = { Text("Port", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                label = { Text("Port", fontFamily = JetBrainsMono, fontSize = 12.sp) },
                 singleLine = true, isError = portError,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(6.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = RubidiumAccent, unfocusedBorderColor = RubidiumOutlineStrong,
+                    focusedBorderColor = RubidiumAccentLight, unfocusedBorderColor = RubidiumOutlineStrong,
                     focusedLabelColor = RubidiumAccentLight, cursorColor = RubidiumAccentLight),
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, color = RubidiumOnBackground),
+                textStyle = LocalTextStyle.current.copy(fontFamily = JetBrainsMono, color = RubidiumOnBackground),
                 supportingText = if (portError) {
-                    { Text("Valid port range is 1-65535", color = RubidiumError, fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    { Text("Valid port range is 1-65535", color = RubidiumError, fontSize = 10.sp, fontFamily = JetBrainsMono) }
                 } else null
             )
             if (recentServers.isNotEmpty()) {
                 Text("RECENT SERVERS", fontSize = 10.sp,
-                    color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                    color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
                 Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     recentServers.forEach { (h, p) ->
@@ -1785,7 +1748,7 @@ private fun ServerSettingsPanel(
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
                             Text("$h:$p", fontSize = 9.sp,
-                                color = RubidiumAccentLight, fontFamily = FontFamily.Monospace)
+                                color = RubidiumAccentLight, fontFamily = JetBrainsMono)
                         }
                     }
                 }
@@ -1795,7 +1758,7 @@ private fun ServerSettingsPanel(
                     shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, RubidiumOutlineStrong),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = RubidiumOnSurface)
-                ) { Text("DEFAULT", fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+                ) { Text("DEFAULT", fontFamily = JetBrainsMono, fontSize = 12.sp) }
                 Button(
                     onClick = {
                         val p = portInput.toIntOrNull()
@@ -1804,7 +1767,7 @@ private fun ServerSettingsPanel(
                     },
                     modifier = Modifier.weight(1f), shape = RoundedCornerShape(6.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = RubidiumAccent)
-                ) { Text("SAVE", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) }
+                ) { Text("SAVE", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold) }
             }
         }
     }
@@ -1826,12 +1789,12 @@ private fun LanServerRow(server: LanServerInfo, onClick: () -> Unit) {
             Text(
                 server.motd.ifBlank { "Minecraft World" },
                 fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                color = RubidiumOnBackground, fontFamily = FontFamily.Monospace,
+                color = RubidiumOnBackground, fontFamily = JetBrainsMono,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             Text(
                 "${server.host}:${server.port} · ${server.playerCount}/${server.maxPlayers} · ${server.mcVersion}",
-                fontSize = 9.sp, color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp, color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
         }
@@ -1858,25 +1821,25 @@ private fun AuthDialog(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Text("MICROSOFT ACCOUNT", fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                    color = RubidiumOnBackground, fontFamily = FontFamily.Monospace)
+                    color = RubidiumOnBackground, fontFamily = JetBrainsMono)
                 HorizontalDivider(color = RubidiumOutline)
                 when (authState) {
                     is AuthState.Success -> {
-                        Text("SIGNED IN", color = RubidiumSuccess, fontFamily = FontFamily.Monospace,
+                        Text("SIGNED IN", color = RubidiumSuccess, fontFamily = JetBrainsMono,
                             fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         Text(authState.gamertag, fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                            color = RubidiumOnBackground, fontFamily = FontFamily.Monospace)
+                            color = RubidiumOnBackground, fontFamily = JetBrainsMono)
                         Button(onClick = onSignIn, modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = RubidiumAccent),
                             shape = RoundedCornerShape(6.dp)
-                        ) { Text("SIGN IN WITH ANOTHER ACCOUNT", fontFamily = FontFamily.Monospace,
+                        ) { Text("SIGN IN WITH ANOTHER ACCOUNT", fontFamily = JetBrainsMono,
                             fontWeight = FontWeight.Bold, fontSize = 12.sp, textAlign = TextAlign.Center) }
                         Button(onClick = onSignOut, modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = RubidiumError),
                             shape = RoundedCornerShape(6.dp)
-                        ) { Text("SIGN OUT", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) }
+                        ) { Text("SIGN OUT", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold) }
                         TextButton(onClick = onDismiss) {
-                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
                         }
                     }
                     is AuthState.WaitingForWebView, is AuthState.Loading -> {
@@ -1886,34 +1849,34 @@ private fun AuthDialog(
                                 "Opening Microsoft sign-in window..."
                             else
                                 "Verifying account...",
-                            color = RubidiumOnSurface, fontFamily = FontFamily.Monospace, fontSize = 13.sp,
+                            color = RubidiumOnSurface, fontFamily = JetBrainsMono, fontSize = 13.sp,
                             textAlign = TextAlign.Center
                         )
                         TextButton(onClick = onCancel) {
-                            Text("CANCEL", color = RubidiumError, fontFamily = FontFamily.Monospace)
+                            Text("CANCEL", color = RubidiumError, fontFamily = JetBrainsMono)
                         }
                     }
                     is AuthState.Error -> {
                         Text("ERROR: ${authState.message}", color = RubidiumError,
-                            fontFamily = FontFamily.Monospace, fontSize = 12.sp, textAlign = TextAlign.Center)
+                            fontFamily = JetBrainsMono, fontSize = 12.sp, textAlign = TextAlign.Center)
                         Button(onClick = onSignIn, modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = RubidiumAccent),
                             shape = RoundedCornerShape(6.dp)
-                        ) { Text("RETRY", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) }
+                        ) { Text("RETRY", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold) }
                         TextButton(onClick = onDismiss) {
-                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
                         }
                     }
                     else -> {
                         Text("Sign in with your Xbox/Microsoft account.\nThe sign-in page will open inside the app.",
-                            color = RubidiumOnSurface, fontFamily = FontFamily.Monospace,
+                            color = RubidiumOnSurface, fontFamily = JetBrainsMono,
                             textAlign = TextAlign.Center, fontSize = 13.sp)
                         Button(onClick = onSignIn, modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = RubidiumAccent),
                             shape = RoundedCornerShape(6.dp)
-                        ) { Text("SIGN IN", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) }
+                        ) { Text("SIGN IN", fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold) }
                         TextButton(onClick = onDismiss) {
-                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = FontFamily.Monospace)
+                            Text("CLOSE", color = RubidiumOnSurfaceDim, fontFamily = JetBrainsMono)
                         }
                     }
                 }
@@ -1924,7 +1887,7 @@ private fun AuthDialog(
 
 
 @Composable
-private fun RouterGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun RouterGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -1960,7 +1923,7 @@ private fun RouterGlyph(modifier: Modifier = Modifier, tint: Color = Color.White
 }
 
 @Composable
-private fun PersonGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun PersonGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -1976,7 +1939,7 @@ private fun PersonGlyph(modifier: Modifier = Modifier, tint: Color = Color.White
 }
 
 @Composable
-private fun HomeGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun HomeGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -1997,7 +1960,7 @@ private fun HomeGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) 
 }
 
 @Composable
-private fun CubeGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun CubeGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -2022,7 +1985,7 @@ private fun CubeGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) 
 }
 
 @Composable
-private fun DocumentGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun DocumentGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -2046,7 +2009,7 @@ private fun DocumentGlyph(modifier: Modifier = Modifier, tint: Color = Color.Whi
 }
 
 @Composable
-private fun GearGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun GearGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(20.dp)) {
         val w = size.width
         val h = size.height
@@ -2070,7 +2033,7 @@ private fun GearGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) 
 }
 
 @Composable
-private fun DiscordGlyph(modifier: Modifier = Modifier, tint: Color = Color.White) {
+private fun DiscordGlyph(modifier: Modifier = Modifier, tint: Color = RubidiumOnBackground) {
     Canvas(modifier = modifier.size(18.dp)) {
         val w = size.width
         val h = size.height

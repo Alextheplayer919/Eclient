@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches RubidiumBackground in ui/theme/RibidiumTheme.kt, so the window
+         behind the Compose content is the same cream as the app instead of the
+         black default (no dark flash on launch). -->
+    <color name="pastel_cream">#FFFBEB</color>
+</resources>

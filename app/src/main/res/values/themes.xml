@@ -4,8 +4,11 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
-        <!-- Dark pastel theme: keep the status bar icons light.
-             windowLightStatusBar is API 23+, safe at minSdk 26. -->
-        <item name="android:windowLightStatusBar">false</item>
+        <!-- Light pastel theme: the status bar sits over a cream background, so
+             its icons must be dark. windowLightStatusBar is API 23+, safe at
+             minSdk 26. -->
+        <item name="android:windowLightStatusBar">true</item>
+        <!-- Cream window background instead of the dark Material default. -->
+        <item name="android:windowBackground">@color/pastel_cream</item>
     </style>
 </resources>

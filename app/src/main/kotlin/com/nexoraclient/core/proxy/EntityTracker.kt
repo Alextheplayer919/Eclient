@@ -180,10 +180,11 @@ object EntityTracker : PacketEventBus.PacketListener {
         cleanupJob?.cancel()
         cleanupJob = metadataScope.launch {
             while (true) {
-                val perf = com.rubidiumclient.module.ModuleManager.byName("Performance")
-                    as? com.rubidiumclient.module.misc.Performance
-                val intervalMs = perf?.entityCleanupIntervalMs?.value?.toLong() ?: 10_000L
-                val timeoutMs  = perf?.staleEntityTimeoutMs?.value?.toLong() ?: 30_000L
+                // The Performance module used to own these two values; with the
+                // modules removed the cleanup cadence is fixed again at the
+                // defaults it used to fall back to.
+                val intervalMs = 10_000L
+                val timeoutMs  = 30_000L
                 kotlinx.coroutines.delay(intervalMs)
                 try { removeStale(timeoutMs) } catch (_: Exception) {}
                 try {

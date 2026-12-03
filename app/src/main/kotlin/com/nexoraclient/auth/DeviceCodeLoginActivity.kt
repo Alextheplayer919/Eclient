@@ -39,13 +39,15 @@ class DeviceCodeLoginActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val root = RelativeLayout(this).apply {
-            setBackgroundColor(0xFF0D0D14.toInt())
+            // Matches RubidiumBackground in ui/theme/RibidiumTheme.kt — this is a
+            // plain-View screen, so the value is spelled out rather than imported.
+            setBackgroundColor(0xFFFFFBEB.toInt())
         }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             id = View.generateViewId()
             isIndeterminate = true
-            indeterminateDrawable?.setTint(0xFF9B59B6.toInt())
+            indeterminateDrawable?.setTint(0xFFF7D154.toInt())
             layoutParams = RelativeLayout.LayoutParams(
                 RelativeLayout.LayoutParams.MATCH_PARENT, 8
             ).apply { addRule(RelativeLayout.ALIGN_PARENT_TOP) }
