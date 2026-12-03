@@ -33,6 +33,33 @@ jobs:
           echo "relay/Protocol mevcut ✓"
           find relay/Protocol -maxdepth 1 -type d
 
+      # ── Overlay lifecycle regression guard ────────────────────────────────
+      # The click GUI lives in a foreground Service, so it OUTLIVES the task by
+      # default. Without these, swiping the app from Recents left the overlay
+      # floating on screen and Disconnect appeared to do nothing (the stats
+      # poller and the notification were never torn down). Cheap source check so
+      # a refactor cannot quietly bring the bug back.
+      - name: Overlay teardown guard
+        run: |
+          f=app/src/main/kotlin/com/nexoraclient/ui/overlay/OverlayService.kt
+          fail=0
+          need() {
+            if ! grep -q "$1" "$f"; then
+              echo "!! OverlayService is missing $2"; fail=1
+            else
+              echo "  [OK] $2"
+            fi
+          }
+          need 'override fun onTaskRemoved'      'onTaskRemoved() — Recents swipe must tear the overlay down'
+          need 'START_NOT_STICKY'                'START_NOT_STICKY — the service must not resurrect itself'
+          need 'serviceScope.cancel()'           'serviceScope.cancel() — the stats poller must not outlive teardown'
+          need 'stopForeground'                  'stopForeground() — the ongoing notification must clear'
+          if grep -q 'return START_STICKY' "$f"; then
+            echo "!! OverlayService still returns START_STICKY"; fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "overlay teardown ✓"
+
       - uses: actions/cache@v4
         with:
           path: |
